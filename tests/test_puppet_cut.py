@@ -33,6 +33,20 @@ def figure(view, swing_deg=18, grow=6, ear=True):
     return Image.fromarray(art).resize((1024, 1024), Image.LANCZOS), V
 
 
+# ---- landmarks: a figure's own proportions off its silhouette (here a tall one: small head, long legs)
+lmk = np.zeros((600, 400), bool); gy, gx = np.mgrid[:600, :400]
+lmk |= (gx - 200) ** 2 + (gy - 60) ** 2 < 30 ** 2                 # head
+lmk[85:110, 190:210] = True; lmk[110:300, 150:250] = True         # neck, torso
+lmk[300:560, 150:190] = True; lmk[300:560, 210:250] = True        # legs, the gap between them closes at y 300
+lmk[515:535, 150:164] = False; lmk[515:535, 236:250] = False      # ankles
+lmk[540:560, 130:190] = True; lmk[540:560, 210:270] = True        # feet
+lm = pc.landmarks(lmk)
+assert abs(lm["top"] - 31) <= 1 and lm["ground"] == 560 and abs(lm["crotch"][0] - 200) <= 1 and abs(lm["crotch"][1] - 300) <= 2
+assert abs(lm["neck"][0] - 200) <= 2 and 88 <= lm["neck"][1] <= 110
+assert all(a and 515 <= a[1] <= 535 for a in lm["ankles"]) and lm["ankles"][0][0] < 200 < lm["ankles"][1][0]
+lmk[300:560, 190:210] = True                                      # feet together: no crotch, no ankles; the neck still shows
+lm = pc.landmarks(lmk); assert lm["crotch"] is None and lm["ankles"] == [None, None] and lm["neck"]
+
 # ---- one view: nothing is lost, every pixel has one owner, hidden ends only under parts drawn later
 img, V0 = figure("front")
 cut = pc.cut_view(spec, "front", img)

@@ -5,7 +5,9 @@ rest pose are the approved image, pixel for pixel.
   1. place     the figure on the paint canvas: feet on the base template's ground line, scaled to its height (x the
                race's `height`)
   2. fit       the base template's parts laid onto the figure bone by bone: torso and head first, then each limb as a
-               chain with one length scale and its own angles and widths (fit_view). Only the silhouette is read.
+               chain with one length scale and its own angles and widths (fit_view). Only the silhouette is read. The
+               search starts from the figure's own proportions (landmarks: neck, crotch, ankles, hand tips), so a tall
+               figure with a small head is found as well as a chibi one.
   3. template  the build's own template from the fit (build_template): the base template's joints moved to the figure,
                its outlines stretched along and across each bone. Same parts, same draw order, same joint names.
   4. cut       every figure pixel gets one owner: the fitted shapes, grown through the art (labels). A part = its own
@@ -37,6 +39,10 @@ TRIM = 1            # canvas px trimmed off the figure's edge (the outline's fad
 D_HIDDEN = 0.6      # how far FLUX may repaint the hidden areas, which start in the part's own colour (the Paint step's 0.9
                     # starts from clay)
 LIMB_SCALES = np.arange(0.6, 1.56, 0.08)
+LIMB_NEAR = np.arange(0.88, 1.17, 0.04)             # a limb's length around the length measured on the figure
+W_REACH = 1.0                                       # what missing the measured ankle / hand tip costs (per limb length)
+HAND_LENS = np.array([0.45, 0.55, 0.67, 0.8, 0.95, 1.12])   # a hand's / foot's length against its limb's scale
+LIMB_WIDS = (0.45, 0.57, 0.7, 0.9, 1.15, 1.45)      # a limb's width against its length scale (thin limbs on tall figures)
 W_STRAY = (0.05, 0.04, 0.02)   # cost of straying: |log length|, |log width / length|, |angle|
 LIMB_STRAY = 0.1                # cost of a limb's length scale straying from 1 (|log|): a silhouette rarely shows where a
                                 # straight limb bends, so without clear gain its joints stay in the template's proportion
@@ -155,8 +161,94 @@ def _refine(f, inside, ring, fg, ref=1.0, shift=4):
     return out
 
 
+def _runs(row) -> list:
+    """[(x0, x1)]: the runs of True in a boolean row (x1 exclusive)."""
+    d = np.diff(np.concatenate(([0], row.astype(np.int8), [0])))
+    return list(zip(np.nonzero(d == 1)[0].tolist(), np.nonzero(d == -1)[0].tolist()))
+
+
+def _over(a, b) -> int:
+    return min(a[1], b[1]) - max(a[0], b[0])
+
+
+def _valley(w):
+    """The index of the narrowest place of a width profile between its first bulge (a head, a foot) and where it widens
+    again (the shoulders, the calf); None when the profile has no such waist."""
+    w = np.array(w, float)
+    if len(w) > 9:
+        w = np.array([np.median(w[max(0, i - 2):i + 3]) for i in range(len(w))])
+    M = m = 0.0; n = 0
+    for i, v in enumerate(w):   # M: the widest so far; m, n: the narrowest since
+        if (m < 0.9 * M and v >= 1.6 * m) or (m < 0.8 * M and v >= 1.35 * m):
+            return n
+        if v > M and m >= 0.9 * M:   # still the first bulge growing (once it has narrowed, a wider row is the far side)
+            M = m = v; n = i
+        elif v < m:
+            m = v; n = i
+    return None
+
+
+def _follow(fg, run, rows):
+    """A run followed row by row (the run of each next row that overlaps it most): [(y, x0, x1)], until it ends."""
+    out = []
+    for y in rows:
+        hit = [q for q in _runs(fg[y]) if _over(q, run) > 0]
+        if not hit:
+            break
+        run = max(hit, key=lambda q: _over(q, run)); out.append((y, run[0], run[1]))
+    return out
+
+
+def landmarks(fg: np.ndarray) -> dict:
+    """The figure's own proportions, read off its silhouette (canvas px): `top` and `ground` (y), `crotch` (x, y: where
+    the gap between the legs closes, followed up from the feet), `neck` (x, y: the narrowest row between the head and
+    the shoulders, followed down from the crown) and `ankles` ([left, right] in the image: each leg's narrowest row
+    above its foot). One is None when the silhouette doesn't show it (feet together, a head that sits on the shoulders,
+    a leg without a waist at the ankle): the fit then starts from the template's own layout there."""
+    ys = np.nonzero(fg.any(1))[0]; top, ground = int(ys[0]), int(ys[-1]) + 1; H = ground - top
+    out = {"top": top, "ground": ground, "crotch": None, "neck": None, "ankles": [None, None]}
+    gap = None; first = None
+    for y in range(ground - 1 - max(2, H // 40), top + H // 4, -1):
+        inner = [(a[1], b[0]) for a, b in zip(_runs(fg[y]), _runs(fg[y])[1:])]
+        if gap is None:
+            if inner:
+                gap = max(inner, key=lambda g: g[1] - g[0]); rs = _runs(fg[y])
+                first = (y, next(r for r in rs if r[1] == gap[0]), next(r for r in rs if r[0] == gap[1]))
+            elif y < ground - H * 0.2:
+                break
+            continue
+        hit = [g for g in inner if _over(g, gap) > 0]
+        if not hit:
+            if 0.12 < (ground - y) / H < 0.7:
+                out["crotch"] = ((gap[0] + gap[1]) / 2, float(y + 1))
+            break
+        gap = max(hit, key=lambda g: _over(g, gap))
+    run, w, cx = None, [], []
+    for y in range(top, top + int(H * 0.6)):
+        runs = _runs(fg[y]); hit = runs if run is None else [r for r in runs if _over(r, run) > 0]
+        if not hit:
+            break
+        run = max(hit, key=(lambda r: r[1] - r[0]) if run is None else (lambda r: _over(r, run)))
+        w.append(run[1] - run[0]); cx.append((run[0] + run[1]) / 2)
+    n = _valley(w)
+    if n is not None and 0.06 < n / H < 0.55:
+        out["neck"] = (cx[n], float(top + n))
+    if out["crotch"]:   # each leg from its sole up to the crotch: the ankle is its waist above the foot
+        cy = int(out["crotch"][1])
+        for side in (0, 1):
+            down = _follow(fg, first[1 + side], range(first[0] + 1, ground))
+            y0, a, b = down[-1] if down else (first[0],) + first[1 + side]
+            leg = [(y0, a, b)] + _follow(fg, (a, b), range(y0 - 1, cy, -1))
+            n = _valley([r[2] - r[1] for r in leg])
+            if n is not None and (y0 - leg[n][0]) < 0.45 * (y0 - cy):
+                out["ankles"][side] = ((leg[n][1] + leg[n][2]) / 2, float(leg[n][0]))
+    return out
+
+
 def fit_view(V: dict, parts: dict, fg: np.ndarray, seed: int = 7) -> dict:
-    """{part: Fit}: the template view V (its rendered `parts` on the paint canvas) laid on the figure mask fg."""
+    """{part: Fit}: the template view V (its rendered `parts` on the paint canvas) laid on the figure mask fg. The
+    search starts from the figure's own proportions (landmarks: neck, crotch, ground), so a figure with a small head and
+    long legs is found as well as one built like the template."""
     rng = np.random.default_rng(seed); S = parts[V["order"][0]][0].shape[0] / rig.PX
     masks = {n: parts[n][0][..., 3] > 127 for n in V["order"]}; figure = np.any(list(masks.values()), 0)
     pin = {n: _sample(m, N_IN, rng) for n, m in masks.items()}
@@ -164,31 +256,68 @@ def fit_view(V: dict, parts: dict, fg: np.ndarray, seed: int = 7) -> dict:
     J = lambda name: complex(*(np.array(rig.joint(V, name), float) * S))
     unit = lambda z: z / (abs(z) or 1.0)
     out = {}
+    # the figure's proportions against the template's: where the pelvis is, and how long torso, head and legs are
+    lm = landmarks(fg); tys = np.nonzero(figure.any(1))[0]; t_top, t_ground = float(tys[0]), float(tys[-1] + 1)
+    Pt, Ct, Nt = J("pelvis"), J("crotch"), J("neck")
+    s_torso = s_head = s_leg = 1.0; m_pelvis = Pt
+    if lm["crotch"]:
+        Ca = complex(*lm["crotch"]); s_leg = (lm["ground"] - Ca.imag) / max(1.0, t_ground - Ct.imag)
+        if lm["neck"]:
+            s_torso = (Ca.imag - lm["neck"][1]) / max(1.0, Ct.imag - Nt.imag)
+        m_pelvis = Ca + (Pt - Ct) * s_torso
+    if lm["neck"]:
+        s_head = (lm["neck"][1] - lm["top"]) / max(1.0, Nt.imag - t_top)
+    s_torso, s_head, s_leg = (float(np.clip(v, 0.3, 3.0)) for v in (s_torso, s_head, s_leg))
+    fys, fxs = np.nonzero(fg)
+    legs = sorted((k for k in V["joints"] if k.startswith("leg")), key=lambda k: V["joints"][k]["end"][0])
+
+    def leg_scale(k):   # the leg's length from the art: hip (the fitted torso's) to that leg's ankle
+        ank = lm["ankles"][legs.index(k)] if len(legs) == 2 else None
+        if not ank:
+            return None, None
+        j = V["joints"][k]; piv, end = complex(*j["pivot"]) * S, complex(*j["end"]) * S
+        return float(np.clip(abs(complex(*ank) - out["torso"].to_art(piv)) / max(1.0, abs(end - piv)), 0.3, 3.0)), complex(*ank)
+
+    def arm_scale(k):   # the arm's length from the art: shoulder (the fitted torso's) to the figure's far point that side
+        j = V["joints"][k]; piv, tip = complex(*j["pivot"]) * S, complex(*j["tip"]) * S
+        if not lm["neck"] or abs(tip.real - piv.real) < 8:
+            return None, None
+        x = fxs.max() if tip.real > piv.real else fxs.min(); far = complex(x, fys[fxs == x].mean())
+        if far.imag < lm["neck"][1]:   # an ear or the head sticks out further than the hand
+            return None, None
+        return float(np.clip(abs(far - out["torso"].to_art(piv)) / max(1.0, abs(tip - piv)), 0.3, 3.0)), far
     # torso: around the pelvis, its own height and width
-    t = J("pelvis"); b = unit(J("neck") - t)
-    f, _ = _best(t, b, pin["torso"], prg["torso"], fg, t, range(-36, 37, 6), np.radians(np.arange(-15, 16, 5)),
-                 np.arange(0.7, 1.36, 0.05), np.arange(0.7, 1.61, 0.1))
-    out["torso"] = _refine(f, pin["torso"], prg["torso"], fg)
+    t = Pt; b = unit(Nt - t)
+    f, _ = _best(t, b, pin["torso"], prg["torso"], fg, m_pelvis, range(-36, 37, 6), np.radians(np.arange(-15, 16, 5)),
+                 s_torso * np.arange(0.7, 1.36, 0.05), np.arange(0.4, 1.61, 0.1), ref=s_torso)
+    out["torso"] = _refine(f, pin["torso"], prg["torso"], fg, ref=s_torso)
     # head: from the neck, one scale (its outline comes from the art anyway)
-    t = J("neck"); m0 = out["torso"].to_art(t)
-    f, _ = _best(t, 1j, pin["head"], prg["head"], fg, m0, range(-36, 37, 6), np.radians(np.arange(-20, 21, 5)),
-                 np.arange(0.6, 1.41, 0.05), (1.0,))
-    out["head"] = _refine(f, pin["head"], prg["head"], fg)
+    t = Nt; m0 = out["torso"].to_art(t)
+    if lm["neck"] and lm["crotch"]:
+        m0 = complex(m0.real, lm["neck"][1])   # the art says where the neck is; the torso fit says where sideways
+    f, _ = _best(t, 1j, pin["head"], prg["head"], fg, m0, np.arange(-36, 37, 6) * float(np.clip(s_head, 0.4, 1.0)),
+                 np.radians(np.arange(-20, 21, 5)), s_head * np.arange(0.6, 1.41, 0.05), (1.0,), ref=s_head)
+    out["head"] = _refine(f, pin["head"], prg["head"], fg, ref=s_head)
     # limbs: a chain with one length scale; each segment its own angle and width, the hand a little freedom in length
     for k in sorted({n.split(".")[0] for n in V["limbs"]}):
         names = [f"{k}.{s}" for s in ("upper", "lower", "hand")]
         bone = {n: (J(V["limbs"][n]["from"]), J(V["limbs"][n]["to"])) for n in names}
-        best = None
-        for s in LIMB_SCALES:
+        best = None; leg = k.startswith("leg"); est, goal = leg_scale(k) if leg else arm_scale(k)
+        root_ = out["torso"].to_art(bone[names[0]][0])
+        s_mid = est or (s_leg if k.startswith("leg") else float(np.sqrt(s_torso * s_leg)))
+        for s in s_mid * (LIMB_NEAR if est else LIMB_SCALES):   # measured: search near it; not: the whole range
             chain, total = {}, 0.0; parent = out["torso"]
             for n in names:
                 t0, t1 = bone[n]; seg = n.split(".")[1]
                 f, v = _best(t0, unit(t1 - t0), pin[n], prg[n], fg, parent.to_art(t0),
                              (0,) if seg == "lower" else (range(-12, 13, 6) if seg == "upper" else range(-6, 7, 6)),
                              np.radians(np.arange(-132, 133, 6)) if seg == "hand" else np.radians(np.arange(-72, 73, 6)),
-                             s * np.array([0.85, 1.0, 1.18]) if seg == "hand" else (s,), (0.7, 0.9, 1.15, 1.45), ref=s)
+                             s * HAND_LENS if seg == "hand" else (s,), LIMB_WIDS, ref=s)
                 chain[n] = f; total += v; parent = f
-            total -= LIMB_STRAY * abs(np.log(s))
+            total -= LIMB_STRAY * abs(np.log(s / s_mid))
+            if goal is not None:   # the measured ankle / hand tip: the chain has to arrive there
+                reach = chain[names[2]].m0 if leg else chain[names[2]].to_art(bone[names[2]][1])
+                total -= W_REACH * abs(reach - goal) / max(1.0, abs(goal - root_))
             if best is None or total > best[0]:
                 best = (total, chain, s)
         _, chain, s = best; parent = was = out["torso"]
