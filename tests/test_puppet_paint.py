@@ -23,6 +23,15 @@ def respond(nodes, uploads):
     i = info(nodes, uploads); calls.append((i["prompt"], i["refs"])); return default_respond(nodes, uploads)
 
 
+# the face removal reaches up to the head's outline: its width is measured (dark rings in from the silhouette), so a thin
+# line on a small head and a thick one on a chibi head both leave no rim of features behind; edge shading isn't line
+_yy, _xx = np.mgrid[:200, :200]; _r = np.hypot(_xx - 100, _yy - 100)
+_px = np.zeros((200, 200, 3), float); _px[_r < 80] = (200, 160, 130); _px[(_r >= 76) & (_r < 80)] = (20, 15, 15)
+assert ppt.line_width(_r < 80, _px, np.array([200, 160, 130.0])) in (3, 4, 5)
+_px[(_r >= 60) & (_r < 76)] = (150, 115, 90)   # a shaded rim inside the line: still the same line
+assert ppt.line_width(_r < 80, _px, np.array([200, 160, 130.0])) in (3, 4, 5)
+_px[_r < 80] = (200, 160, 130); assert ppt.line_width(_r < 80, _px, np.array([200, 160, 130.0])) == 0
+
 fake = FakeComfy(respond).start()
 body, clothes = ppt.prompts("human.female")
 assert "female" in body and ppt.spec()["sexes"]["female"]["extra"] in body and ppt.spec()["sexes"]["female"]["clothes"] in clothes

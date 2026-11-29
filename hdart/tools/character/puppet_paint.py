@@ -350,16 +350,34 @@ def from_mannequin(spec_, view, parts, ramp, race, guide):
     return out, inits, {n: round(f.score, 2) for n, f in fits.items()}
 
 
+def line_width(a, px, med, most=FACE_INSET) -> int:
+    """How thick a part's outline is (px): how many rings in from its silhouette `a` are mostly line-dark (much darker
+    than the skin colour `med`; shading near the edge doesn't count)."""
+    dark = px.sum(-1) < 0.55 * float(np.sum(med))
+    for d in range(most):
+        nxt = imageops.erode_cross(a, 1); ring = a & ~nxt
+        if not ring.any() or dark[ring].mean() < 0.5:
+            return d
+        a = nxt
+    return most
+
+
 def blank_head(parts, spec_, fig_px, prompt, seed, tag):
     """Takes the face off: the head's inside filled from its own skin shading (dark lines, teeth and eyes left out of the
-    average), then a light pass redraws it, so nothing is left for FLUX to keep. The ears lie outside and stay."""
-    head = parts["head"][0]
+    average), then a light pass redraws it, so nothing is left for FLUX to keep. The ears lie outside and stay. The
+    inside reaches up to the head's outline (its measured width + 2 px), whatever the head's size: on a three-quarter
+    head the far eye, the nose and the mouth corner sit right at the edge."""
+    head = parts["head"][0]; a = head[..., 3] > 127
     tpl = pt.render(spec_, "front", S)["head"][0][..., 3] > 127   # the head as painted, without the ears beyond the template
-    inside = imageops.erode_cross(head[..., 3] > 127, FACE_INSET) & imageops.grow(tpl, FACE_INSET); box, _ = rig.head_box({"head": head})
-    px = fig_px.astype(float); med = np.median(px[inside], 0); w = inside & (np.abs(px - med).sum(-1) < 110)
+    near = imageops.grow(tpl, FACE_INSET); box, _ = rig.head_box({"head": head})
+    px = fig_px.astype(float); core = imageops.erode_cross(a, FACE_INSET) & near
+    med = np.median(px[core if core.any() else a], 0)
+    inside = imageops.erode_cross(a, line_width(a, px, med) + 2) & near
+    w = inside & (np.abs(px - med).sum(-1) < 110)
     blur = lambda a: np.asarray(Image.fromarray(a.astype(np.uint8)).filter(ImageFilter.GaussianBlur(36)), float)
     wt = blur(w * 255)[..., None]; fill = np.dstack([blur(px[..., i] * w) for i in range(3)]) * 255 / np.maximum(wt, 1)
-    soft = np.asarray(Image.fromarray((inside * 255).astype(np.uint8)).filter(ImageFilter.GaussianBlur(5)), float)[..., None] / 255
+    soft = np.asarray(Image.fromarray((inside * 255).astype(np.uint8)).filter(ImageFilter.GaussianBlur(2)), float) / 255
+    soft = np.maximum(soft, inside)[..., None]   # full strength inside, a short feather into the outline
     init = np.clip(px * (1 - soft) + fill * soft, 0, 255).astype(np.uint8)
     painted = _head_run(init, box, soft[..., 0], prompt, seed, D_BLANK, tag)
     return np.clip(px * (1 - soft) + painted * soft, 0, 255).astype(np.uint8)
