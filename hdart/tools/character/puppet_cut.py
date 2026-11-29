@@ -385,6 +385,28 @@ def labels(order, shapes: dict, fg: np.ndarray) -> np.ndarray:
     return lab
 
 
+def round_joints(V: dict, order, lab: np.ndarray, fg: np.ndarray, S: float) -> tuple:
+    """Shoulders and hips as round joints: (lab, {limb: disc}). Each upper limb ends in a disc about its pivot, as wide
+    as the figure is there (the pivot's distance to the background). The limb owns the figure inside the disc when it is
+    drawn over the torso, and gives the torso what it had beyond the disc on the body's side of the pivot (shoulder top,
+    armpit, hip), so turning it about the pivot neither opens a gap nor swings a corner out."""
+    lab = lab.copy(); ti = order.index("torso"); N = lab.shape[0]; yy, xx = np.mgrid[:N, :N]
+    bys, bxs = np.nonzero(~fg); discs = {}
+    for k in sorted({n.split(".")[0] for n in V["limbs"] if n.startswith("arm")}):   # hips: the briefs cross the joint
+        j = V["joints"][k]; px_, py_ = np.array(j["pivot"], float) * S; mx, my = np.array(j["mid"], float) * S
+        d = np.hypot(mx - px_, my - py_) or 1.0; ux, uy = (mx - px_) / d, (my - py_) / d
+        near = (np.abs(bxs - px_) < 200) & (np.abs(bys - py_) < 200)
+        R = float(np.hypot(bxs[near] - px_, bys[near] - py_).min()) if near.any() else float(j["R"]) * S
+        R = float(np.clip(R, 0.5 * j["R"] * S, 1.6 * j["R"] * S))
+        disc = (xx - px_) ** 2 + (yy - py_) ** 2 <= R * R; behind = (xx - px_) * ux + (yy - py_) * uy < 0
+        i = order.index(f"{k}.upper")
+        lab[(lab == i) & behind & ~disc] = ti
+        if i > ti:
+            lab[(lab == ti) & disc & fg] = i
+        discs[k] = disc & fg
+    return lab, discs
+
+
 def parts_from(order, shapes: dict, lab: np.ndarray) -> tuple:
     """(own, alpha) masks per part. A part shows its own pixels; its shape may reach on under the parts drawn over it
     (the hidden end, painted later), never over the ones drawn before it: put together, the parts are the figure."""
@@ -404,8 +426,11 @@ def cut_view(spec: dict, view: str, img: Image.Image, height: float = 1.0) -> Cu
     V = build_template(V0, fits, S)
     one = copy.deepcopy(spec); one["views"] = {view: V}
     shapes = pt.render(one, view, S)
-    lab = labels(order, shapes, fg)
+    lab, discs = round_joints(V, order, labels(order, shapes, fg), fg, S)
     own, alpha = parts_from(order, shapes, lab)
+    for k, disc in discs.items():   # both sides of a round joint are whole inside its disc (never over a part below)
+        for n in ("torso", f"{k}.upper"):
+            alpha[n] = alpha[n] | (disc & (lab >= order.index(n)))
     return Cut(view, V, rgb, fg, shapes, own, alpha, fits, {n: round(f.score, 2) for n, f in fits.items()})
 
 
