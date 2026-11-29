@@ -66,6 +66,7 @@ async function loadRace() {
   const r = doc.races[RC.race];
   if (document.activeElement !== $("raceTraits")) $("raceTraits").value = r.traits || "";
   if (document.activeElement !== $("raceDesc")) $("raceDesc").value = r.description || "";
+  if (document.activeElement !== $("raceHeight")) $("raceHeight").value = r.height ?? 1;
   fillSharedPrompts();
   $("raceFrom").innerHTML = `<option value="">(generated)</option>` + Object.keys(doc.races).filter(x => x !== RC.race)
     .map(x => `<option ${x===r.from?"selected":""}>${x}</option>`).join("");
@@ -92,9 +93,20 @@ function progressCard(pr, arcAttrs) {   // a candidate still being made (or fail
     <div class="pbar"><i style="width:${pct}%;${failed ? "background:var(--bad)" : ""}"></i></div></div>
     ${failed || stalled ? `<div class="row" style="margin:0"><button ${arcAttrs} title="Archive it" style="width:auto;padding:2px 8px">✕ archive</button></div>` : ""}</div>`;
 }
-function fitWarn(fit) {   // parts of the mannequin that sat badly on the template: FLUX painted those from the template shape
+function fitWarn(fit) {   // parts whose rig fit scored low: check their joints and cut lines
   const bad = Object.entries(fit || {}).flatMap(([v, f]) => Object.entries(f).filter(([, s]) => s < 0.8).map(([n, s]) => `${v} ${n} ${s}`));
-  return bad.length ? ` · <span style="color:var(--warn)" title="${bad.join(", ")}">${bad.length} part${bad.length > 1 ? "s" : ""} off the template</span>` : "";
+  return bad.length ? ` · <span style="color:var(--warn)" title="${bad.join(", ")}">${bad.length} part${bad.length > 1 ? "s" : ""} fitted poorly</span>` : "";
+}
+function cutRow(sex) {   // the cut step: the approved figure pair becomes the puppet's parts as it is
+  const b = (RC.st.builds || {})[sex];
+  if (sex === "unisex" || !b) return "";
+  const ready = b.front.approved && b.back.approved;
+  return `<div class="row"><b>Cut</b><span class="hint">the approved figure (front + back) cut into parts where it stands: the rig is fitted
+      to it, only the hidden joint ends are painted; ~2 min</span></div>
+    <div class="row"><label>Seed</label><input data-cutseed="${sex}" type="number" value="1" style="max-width:80px">
+      <label class="chip" title="Faces are their own layers (Face tab): the front head is painted blank"><input type="checkbox" data-cutblank="${sex}" style="width:auto" checked> blank face</label>
+      ${ready ? `<button class="primary" data-cut="${sex}">Cut the approved figure into a puppet</button>`
+              : `<span class="hint">Approve this build's figure front and back first.</span>`}</div>`;
 }
 function paintBlock(sex) {   // the Paint step: the clean template painted as this build (figure first, then hidden areas)
   const p = (RC.paint || {})[sex], build = `${RC.race}.${sex}`, ps = RC.pspec;
@@ -106,37 +118,38 @@ function paintBlock(sex) {   // the Paint step: the clean template painted as th
     const has = (f) => c.files.includes(f);
     return `<div class="pcand ${on ? "on" : ""}">
       <div class="row" style="gap:4px;margin:0;flex-wrap:nowrap">${["rest_front.png", "rest_back.png"].filter(has).map(f => `<a href="${u(f.replace("rest_", "walk_").replace(".png", ".gif"))}" target="_blank" title="click: the walk"><img loading="lazy" src="${u(f)}" style="background:#c4c6cc;border-radius:3px"></a>`).join("")}</div>
-      <div class="hint">seed ${c.meta.seed ?? "?"}${c.edited ? " · hand-edited" : ""}${c.stale ? ` · <span style="color:var(--warn)">painted on an older template</span>` : ""}${fitWarn(c.meta.fit)}</div>
+      <div class="hint">${(c.meta.params || {}).cut ? `cut from the figure · ${["front", "back"].filter(v => has(`cut_${v}.png`)).map(v => `<a href="${u(`cut_${v}.png`)}" target="_blank" style="color:inherit" title="The cut: each part's pixels, the hidden ends (hatched), bones and joints">${v} cut</a>`).join(" · ")} · ` : ""}seed ${c.meta.seed ?? "?"}${c.edited ? " · hand-edited" : ""}${c.stale ? ` · <span style="color:var(--warn)">painted on an older template</span>` : ""}${fitWarn(c.meta.fit)}</div>
       <div class="row" style="gap:4px;margin:0"><button data-ppapp="${c.id}" data-sex="${sex}" data-on="${on ? 0 : 1}" style="flex:1">${on ? "✓ approved" : "Approve"}</button>
         <button data-ppedit="${c.id}" data-sex="${sex}" title="Open in the Parts editor">Edit parts</button>
         ${on ? "" : `<button data-pparc="${c.id}" data-sex="${sex}" title="Archive (moves to archive/workshop/paint/)" style="width:auto;padding:2px 8px">✕</button>`}</div></div>`; }).join("");
-  return `<div style="border-top:1px solid var(--line);margin-top:8px;padding-top:8px"><div class="row"><b>Paint</b>
-    <span class="hint">the clean template (Template tab) painted as ${build}: figure first, then the hidden ends; ~1 min each</span></div>
+  return `<div style="border-top:1px solid var(--line);margin-top:8px;padding-top:8px">${cutRow(sex)}<div class="row"><b>Paint</b>
+    <span class="hint">${sex === "unisex" ? "" : "the older route: "}the clean template (Template tab) painted as ${build}: figure first, then the hidden ends; ~1 min each</span></div>
     ${promptField(`pex:${sex}`, `Face &amp; body (${sex})`, e.extra, 2)}
-    ${promptField(`pcl:${sex}`, `Clothes (${sex})`, e.clothes, 1, `Both apply to every race's ${sex}; they're added to the body text above. Shared paint wording (view, completion): Shared prompts card.`)}
+    ${promptField(`pcl:${sex}`, `Clothes (${sex})`, e.clothes, 1, `Both apply to every race's ${sex}. Clothes: what the ${sex} figure wears, and the Paint step's clothes. Face &amp; body: the Paint step only (not the figure). Shared paint wording (view, completion): Shared prompts card.`)}
     <div class="row"><button data-ppsave="${sex}">Save paint prompts</button>
       <label>Candidates</label><input data-ppn="${sex}" type="number" value="2" min="1" max="6" style="max-width:60px">
       <label>Seed</label><input data-ppseed="${sex}" type="number" value="${(p.candidates.length * 7 + 1)}" style="max-width:80px">
       <button class="primary" data-ppgen="${sex}">Queue paint candidates</button></div>
     ${comp ? `<details><summary class="hint">the prompts this sends (front / back; figure pass, then completion pass)</summary>
       ${["front", "back"].map(v => `<div class="hint">${v}: figure</div><div class="prompt">${esc(comp[v].figure)}</div><div class="hint">${v}: completion</div><div class="prompt">${esc(comp[v].complete)}</div>`).join("")}</details>` : ""}
-    <div class="cands pcands">${cands || `<p class="hint">No paint candidates yet.</p>`}</div></div>`;
+    <div class="cands pcands">${cands || `<p class="hint">No puppet candidates yet.</p>`}</div></div>`;
 }
 function renderRaceGrid() {
   const a = document.activeElement;   // don't re-render under the cursor while a prompt is being typed
   if ($("raceGrid").contains(a) && ["TEXTAREA", "INPUT"].includes(a.tagName)) return;
-  const rows = { unisex: "Unisex (the race's base; its mannequin is the Template's reference art)", male: "Male (painted from the Template)",
-                 female: "Female (painted from the Template)" };
+  const rows = { unisex: "Unisex (the race's base; its mannequin is the Template's reference art)", male: "Male (its figure is cut into the puppet)",
+                 female: "Female (its figure is cut into the puppet)" };
+  const what = (sex) => sex === "unisex" ? "Mannequin" : "Figure";
   $("raceGrid").innerHTML = Object.entries(rows).map(([sex, label]) => `<div class="card"><h2 style="margin-top:0">${label}</h2>
-    ${promptField(`sex:${sex}`, `Body (${sex})`, RC.st.spec.sexes[sex], 2, `Every race's ${sex}: used by ${RC.st.builds[sex] ? `the ${sex} mannequin below and ` : ""}its Paint step.`)}
+    ${promptField(`sex:${sex}`, `Body (${sex})`, RC.st.spec.sexes[sex], 2, `Every race's ${sex}: used by ${RC.st.builds[sex] ? `the ${sex} ${what(sex).toLowerCase()} below and ` : ""}its Paint step.`)}
     <div class="row"><button data-sexsave="${sex}">Save body text</button></div>
     ${RC.st.builds[sex] ? `<div class="grid2">${["front", "back"].map(f => {
       const d = RC.st.builds[sex][f];
-      const cands = d.candidates.map(c => `<div class="cand ${c===d.approved?"on":""}"><img loading="lazy" src="${img(c)}">
+      const cands = d.candidates.map(c => `<div class="cand ${c===d.approved?"on":""}"><a href="${img(c)}" target="_blank" title="Open full size"><img loading="lazy" src="${img(c)}" ${sex === "unisex" ? "" : `style="image-rendering:auto"`}></a>
         ${d.stale[c] ? `<div class="hint" style="color:var(--warn)">made from an older source</div>` : ""}
         <div class="row" style="gap:4px;margin:0"><button data-rap="${c}" data-sex="${sex}" data-f="${f}" style="flex:1">${c===d.approved?"✓ approved":"Approve"}</button>
         ${c===d.approved ? "" : `<button data-rdel="${c}" data-sex="${sex}" data-f="${f}" title="Archive (moves to archive/workshop/)" style="width:auto;padding:2px 8px">✕</button>`}</div></div>`).join("");
-      return `<div><div class="row"><b>Mannequin ${f}</b>
+      return `<div><div class="row"><b>${what(sex)} ${f}</b>
         ${d.ready === true ? `<button class="primary" data-rgen="${sex}" data-f="${f}">Queue candidates</button>` : `<span class="hint">${d.ready}</span>`}</div>
         <details><summary class="hint">the prompt this sends (${d.mode === "edit" ? "FLUX edit of the source image" : "text to image"})</summary><div class="prompt">${esc(d.prompt)}</div></details>
         <div class="cands bcands">${cands || `<p class="hint">No candidates yet.</p>`}</div></div>`; }).join("")}</div>` : ""}${paintBlock(sex)}</div>`).join("");
@@ -153,6 +166,9 @@ function renderRaceGrid() {
     const sex = btn.dataset.ppgen, n = +document.querySelector(`[data-ppn="${sex}"]`).value, seed = +document.querySelector(`[data-ppseed="${sex}"]`).value;
     if (RCD[`pex:${sex}`] !== undefined || RCD[`pcl:${sex}`] !== undefined) throw new Error("Save the paint prompts first (they'd be ignored).");
     await queue([{ kind: "paint", build: `${RC.race}.${sex}`, n, seed, label: `${RC.race} · ${sex} · paint` }]); }));
+  document.querySelectorAll("[data-cut]").forEach(btn => btn.onclick = guard(async () => {
+    const sex = btn.dataset.cut, seed = +document.querySelector(`[data-cutseed="${sex}"]`).value;
+    await queue([{ kind: "cut", build: `${RC.race}.${sex}`, seed, blank: document.querySelector(`[data-cutblank="${sex}"]`).checked, label: `${RC.race} · ${sex} · cut` }]); }));
   document.querySelectorAll("[data-ppapp]").forEach(btn => btn.onclick = guard(async () => {
     await post("character.approve_paint", { build: `${RC.race}.${btn.dataset.sex}`, candidate: btn.dataset.ppapp, on: btn.dataset.on === "1" }); await loadRace(); }));
   document.querySelectorAll("[data-pparc]").forEach(btn => btn.onclick = guard(async () => {
@@ -173,6 +189,9 @@ async function saveRaceSpec() {
   const doc = RC.st.spec, r = doc.races[RC.race];
   r.traits = $("raceTraits").value.trim();
   r.description = $("raceDesc").value.trim();
+  const h = +$("raceHeight").value;
+  if (!(h >= 0.4 && h <= 1.3)) throw new Error("Height is between 0.4 and 1.3.");
+  if (h === 1) delete r.height; else r.height = h;
   if ($("raceFrom").value) { r.from = $("raceFrom").value; r.from_edit = $("raceFromEdit").value.trim(); }
   else { delete r.from; delete r.from_edit; }
   await post("character.save_races", { spec: doc }); $("raceStatus").textContent = " saved"; await loadRace();
@@ -187,5 +206,5 @@ setInterval(() => {   // refresh while race jobs run, and once more when the que
 }, 4000);
 
 // <exports>
-export { ORDER, RC, RCD, draft, fillSharedPrompts, fitWarn, initRaces, loadRace, paintBlock, progressCard, promptField, renderRaceGrid, saveRaceSpec };
+export { ORDER, RC, RCD, cutRow, draft, fillSharedPrompts, fitWarn, initRaces, loadRace, paintBlock, progressCard, promptField, renderRaceGrid, saveRaceSpec };
 // </exports>

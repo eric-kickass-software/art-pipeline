@@ -1,6 +1,7 @@
-// The Character Workshop page (/workshop): the Template, Race, Face and Ramps tabs (one module each). Tab anchors:
+// The Character Workshop page (/workshop): the Template, Race, Lineup, Face and Ramps tabs (one module each). Tab anchors:
 // /workshop#races opens the Race tab. The Item Workshop (/items) and the Workshop Editor (/editor) are their own pages.
 import "./races.js";
+import "./lineup.js";
 import "./face.js";
 import "./ramps-tab.js";
 // <imports>

@@ -39,7 +39,8 @@ STATIC_TYPES = {".js": "text/javascript; charset=utf-8", ".css": "text/css; char
 # (the saved queue names its jobs by kind, so a kind keeps its name when its module moves).
 JOB_MODULES = ("hdart.tools.dungeon.generation", "hdart.tools.dungeon.capture", "hdart.tools.dungeon.library",
                "hdart.tools.character.races", "hdart.tools.character.puppet", "hdart.tools.character.puppet_template",
-               "hdart.tools.character.puppet_paint", "hdart.tools.character.puppet_face", "hdart.tools.items.item_workshop",
+               "hdart.tools.character.puppet_paint", "hdart.tools.character.puppet_face", "hdart.tools.character.puppet_cut",
+               "hdart.tools.items.item_workshop",
                "hdart.tools.limner.limner")
 # Every module that declares ops (hdart.core.ops.op); imported at start too.
 OP_MODULE_NAMES = ("hdart.tools.items.items_api", "hdart.tools.character.character_api", "hdart.tools.dungeon.dungeon_api",

@@ -1,12 +1,14 @@
-"""Character Workshop, Races tab: the race mannequins (specs/races.json), their backs and their skin ramp preview.
+"""Character Workshop, Races tab: the race mannequins and figures (specs/races.json), their backs, the lineup and the
+skin ramp preview.
 
-A race = one A-pose unisex mannequin, front and back: the front is painted from the style + race text (or edited from
-another race's front, `from`), the back is an edit of the approved front. Candidates are PNGs under
-sprites/ai/candidates/<race>/<sex>/, listed with their approval in workshop.json (hdart.tools.character.workshop). Male
-and female have no mannequin: the Paint step (hdart.tools.character.puppet_paint) paints them from the Template. Job
+A race has one A-pose unisex mannequin (the Template's reference art): the front is painted from the style + race text
+(or edited from another race's front, `from`), the back is an edit of the approved front. Male and female each have a
+figure (front: text to image in the same style, with the build's own body; back: an edit of the approved front): the
+approved figures are the lineup, and hdart.tools.character.puppet_cut cuts them into puppets. Candidates are PNGs under
+sprites/ai/candidates/<race>/<sex>/, listed with their approval in workshop.json (hdart.tools.character.workshop). Job
 kind "race".
 
-    races_doc / save_races, race_needs / race_prompt, gen_race, approve_race, race_state, archive_base, ramp_preview
+    races_doc / save_races, race_needs / race_prompt, gen_race, approve_race, race_state, lineup, archive_base, ramp_preview
     back_from_front(front_img, seed)   the older double-sided card: the back repainted from the mirrored front
 """
 import base64
@@ -22,7 +24,8 @@ from hdart.core import comfy, config, jobs, store
 from hdart.imaging import imageops, levels, palette
 from hdart.tools.character import workshop as ws
 
-BIG = 512   # the size (px) FLUX paints a mannequin at
+BIG = 512   # the size (px) FLUX paints a unisex mannequin at
+FIG = 1024  # the size (px) of a male / female figure: it is cut into the puppet as it is (hdart.tools.character.puppet_cut)
 
 
 # ----------------------------------------------------------------------------- races (Workshop "Races" tab)
@@ -36,9 +39,15 @@ def races_path() -> Path:
 
 
 SEXES = ("unisex", "male", "female")
-# only the unisex has an A-pose mannequin (the Template's reference art); male and female are painted from the Template
-# (Paint step, hdart/tools/character/puppet_paint.py). Their old mannequins were archived on 2026-10-24.
-MANNEQUIN_SEXES = ("unisex",)
+# The unisex mannequin is the Template's reference art (512 px, pixel LoRA). Male and female have a figure each (2026-11-28):
+# free text-to-image at FIG px in the shared style, with the build's own body shape; its back is an edit of its front.
+# Approved figures are the lineup (lineup()); puppet_cut cuts them into puppets, so nothing forces them into the Template.
+FIGURE_SEXES = ("male", "female")
+FIGURE_BACK = ("Show this exact character from behind: a three-quarter back view facing away to the right, seen slightly "
+               "from above, back of the bald head, no face visible, the same A-pose (both arms straight out and down about "
+               "30 degrees from the body with white space between arm and torso, legs apart at shoulder width), the same "
+               "body, skin and underwear seen from behind. Same art style, same colours, same size and position in the "
+               "frame, plain white background, nothing beneath the feet.")
 RACE_TAIL = ("Same pixel art style, same colours, same size and position in the frame, plain white background, "
              "nothing beneath the feet.")
 
@@ -74,8 +83,8 @@ def race_needs(race, sex, facing, s=None, doc=None):
     prerequisite isn't approved yet."""
     s = s or ws.load_state(); doc = doc or races_doc()
     r = doc["races"][race]
-    if sex not in MANNEQUIN_SEXES:
-        raise ValueError(f"Only the unisex has a mannequin; {sex} is painted from the Template (Paint step).")
+    if sex not in SEXES:
+        raise ValueError(f"Unknown sex {sex!r}: unisex, male or female.")
     if facing == "back":
         src = approved(s, race_build(race, sex), "front")
         if not src:
@@ -88,16 +97,21 @@ def race_needs(race, sex, facing, s=None, doc=None):
                 raise ValueError(f"{race} starts from {r['from']}: approve the {r['from']} unisex front first.")
             return "edit", src
         return "txt2img", None
-    src = approved(s, race_build(race, "unisex"), "front")
-    if not src:
-        raise ValueError(f"Approve the {race} unisex front first.")
-    return "edit", src
+    return "txt2img", None   # a male / female figure: its own text-to-image, so it keeps its own body
+
+
+def figure_clothes(sex: str) -> str:
+    """What a figure wears: the sex's clothes of the Paint step (specs/paint.json, the Race tab's Clothes field)."""
+    doc = json.loads((config.specs_dir() / "paint.json").read_text(encoding="utf-8"))
+    return (doc.get("sexes", {}).get(sex, {}).get("clothes") or "plain grey underwear, bald head, barefoot").strip()
 
 
 def race_prompt(race, sex, facing, doc=None, st=None):
     doc = doc or races_doc(); st = st or ws.style()
     r = doc["races"][race]
     body = doc.get("base_body", "")
+    if facing == "back" and sex in FIGURE_SEXES:
+        return FIGURE_BACK
     if facing == "back":
         return ("Show this exact character from behind: a three-quarter back view facing away to the right, seen slightly "
                 "from above, back of the head, no face visible, the same A-pose (both arms straight out and down about 30 "
@@ -110,7 +124,10 @@ def race_prompt(race, sex, facing, doc=None, st=None):
         parts = [ws.style_text(st, tuple(groups)), doc["pose"], r["traits"], r.get("description", ""),
                  doc["sexes"]["unisex"], body]
         return ", ".join(p.strip() for p in parts if p and p.strip())
-    raise ValueError(f"Only the unisex has a mannequin; {sex} is painted from the Template (Paint step).")
+    groups = [g for g in doc.get("style_groups", ws.ORDER) if g in st["groups"]]
+    parts = [ws.style_text(st, tuple(groups)), doc["pose"], r["traits"], r.get("description", ""), doc["sexes"][sex],
+             "wearing only " + figure_clothes(sex), "neutral expression", body]
+    return ", ".join(p.strip().rstrip(".,") for p in parts if p and p.strip())
 
 
 def gen_race(race, sex, facing, n=4, seed=1):
@@ -119,47 +136,51 @@ def gen_race(race, sex, facing, n=4, seed=1):
     mode, src = race_needs(race, sex, facing, s, doc)
     prompt = race_prompt(race, sex, facing, doc)
     build = race_build(race, sex)
-    b = s["builds"].setdefault(build, {"race": race, "sex": sex, "front": {}, "back": {}})
+    b = s["builds"].setdefault(build, {"race": race, "sex": sex})
+    b.setdefault("front", {}); b.setdefault("back", {})   # a build that only had a paint so far has neither
     out = ws.candidates_dir() / race / sex
     out.mkdir(parents=True, exist_ok=True)
     cands = []
     name = comfy.upload(ws.ai_dir() / src) if mode == "edit" else None
+    fig = sex in FIGURE_SEXES; big = FIG if fig else BIG   # figures: full size, no pixel LoRA (they are the final art)
     for k in range(n):
         sd = seed + k
         if mode == "edit":
-            nodes = comfy.build_edit(name, prompt, seed=sd, lora_strength=0.6, prefix=f"hdart/race_{race}_{sex}_{facing}")
+            nodes = comfy.build_edit(name, prompt, seed=sd, lora_strength=0.0 if fig else 0.6,
+                                     prefix=f"hdart/race_{race}_{sex}_{facing}")
         else:
-            nodes = comfy.build_txt2img(prompt, BIG, BIG, seed=sd, lora_strength=1.0, prefix=f"hdart/race_{race}")
+            nodes = comfy.build_txt2img(prompt, big, big, seed=sd, lora_strength=0.0 if fig else 1.0, prefix=f"hdart/race_{race}")
         dst = out / f"{facing}_s{sd}_{int(time.time())}.png"
-        comfy.image(nodes).convert("RGB").resize((BIG, BIG), Image.LANCZOS).save(dst)
+        comfy.image(nodes).convert("RGB").resize((big, big), Image.LANCZOS).save(dst)
         r_ = ws.rel(dst)
         cands.append(r_)
         b[facing].setdefault("meta", {})[r_] = {"from": src, "seed": sd}
     with ws.edit_state() as s:   # merge: approvals may have happened while ComfyUI ran
-        b2 = s["builds"].setdefault(build, {"race": race, "sex": sex, "front": {}, "back": {}})
+        b2 = s["builds"].setdefault(build, {"race": race, "sex": sex})
+        b2.setdefault("front", {}); b2.setdefault("back", {})
         b2[facing]["candidates"] = cands + [c for c in b2[facing].get("candidates", []) if c not in cands]
         b2[facing].setdefault("meta", {}).update(b[facing]["meta"])
     return cands
 
 
 def approve_race(build, facing, file):
-    """Approve one race mannequin image. A new front invalidates that build's back."""
-    if build.split(".", 1)[-1] not in MANNEQUIN_SEXES:
-        raise ValueError("Only the unisex has a mannequin.")
+    """Approve one race mannequin or figure image. A new front invalidates that build's back."""
     with ws.edit_state() as s:
         b = s["builds"][build]
+        if b.setdefault(facing, {}).get("approved") == file:
+            return b
         b[facing]["approved"] = file
         if facing == "front":
-            b["back"].pop("approved", None)
+            b.setdefault("back", {}).pop("approved", None)
     return b
 
 
 def race_state(race):
-    """For the Race tab: the unisex mannequin per facing (candidates, approval, whether it's stale = made from an image
-    that is no longer the approved source). Male and female have no mannequin (painted from the Template)."""
+    """For the Race tab: each build's mannequin (unisex) or figure (male, female) per facing (candidates, approval,
+    whether it's stale = made from an image that is no longer the approved source)."""
     doc = races_doc(); s = ws.load_state()
     out = {"race": race, "spec": doc, "builds": {}}
-    for sex in MANNEQUIN_SEXES:
+    for sex in SEXES:
         build = race_build(race, sex)
         b = s["builds"].get(build, {"front": {}, "back": {}})
         row = {}
@@ -171,13 +192,45 @@ def race_state(race):
                 src, ready = None, str(e)
             meta = d.get("meta", {})
             row[f] = {"candidates": d.get("candidates", []), "approved": d.get("approved"), "ready": ready,
-                      "prompt": race_prompt(race, sex, f, doc), "mode": "edit" if (f == "back" or
-                                                                                 doc["races"][race].get("from")) else "txt2img",
+                      "prompt": race_prompt(race, sex, f, doc),
+                      "mode": "edit" if (f == "back" or (sex == "unisex" and doc["races"][race].get("from"))) else "txt2img",
                       "stale": {c: bool(meta.get(c, {}).get("from")) and meta[c]["from"] != src for c in d.get("candidates", [])}}
         out["builds"][sex] = row
     pal = palette.palettes_doc()
     out["ramps"] = {n: e for n, e in pal["groups"].get("skin", {}).items() if race in e.get("races", [])}
     return out
+
+
+def figure_box(path) -> list:
+    """[x0, y0, x1, y1, image width, image height]: the figure in an image on white (rows and columns with more than a
+    speck of paint)."""
+    a = imageops.foreground(Image.open(path).convert("RGB"))
+    ys = np.nonzero(a.sum(1) > 3)[0]; xs = np.nonzero(a.sum(0) > 3)[0]
+    if not len(ys) or not len(xs):
+        return [0, 0, a.shape[1], a.shape[0], a.shape[1], a.shape[0]]
+    return [int(xs.min()), int(ys.min()), int(xs.max()) + 1, int(ys.max()) + 1, a.shape[1], a.shape[0]]
+
+
+def lineup() -> dict:
+    """The lineup: every race x male / female x front / back figure, for judging the style and the body shapes across
+    the whole cast before anything is cut. Per cell: its candidates (newest first), the approved one, each one's figure
+    box in the image, and whether it can be generated yet; per race its `height` (1 = the Template figure's height)."""
+    doc = races_doc(); s = ws.load_state(); rows = []
+    for rid, r in doc["races"].items():
+        cells = {}
+        for sex in FIGURE_SEXES:
+            b = s["builds"].get(race_build(rid, sex), {})
+            for f in ("front", "back"):
+                d = b.get(f) or {}
+                try:
+                    race_needs(rid, sex, f, s, doc); ready = True
+                except ValueError as e:
+                    ready = str(e)
+                cands = [c for c in d.get("candidates", []) if (ws.ai_dir() / c).exists()]
+                cells[f"{sex}.{f}"] = {"candidates": cands, "approved": d.get("approved"), "ready": ready,
+                                       "boxes": {c: figure_box(ws.ai_dir() / c) for c in cands}}
+        rows.append({"race": rid, "name": r.get("name", rid), "height": float(r.get("height", 1.0)), "cells": cells})
+    return {"races": rows, "sexes": list(FIGURE_SEXES), "facings": ["front", "back"]}
 
 
 def ramp_preview(build):

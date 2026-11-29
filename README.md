@@ -51,7 +51,7 @@ safe to run again: whatever is already up is left alone. Check: `curl http://127
 
 | URL | Tool | Code | Specs (git) | State / candidates (data root) |
 |---|---|---|---|---|
-| /workshop | **Character Workshop**: tabs Template → Race (mannequins, Paint per sex) → Face (hair, faces) → Ramps | `studio/workshop.html`, `studio/js/workshop/`, `hdart/tools/character/` | `races.json`, `paint.json`, `face.json`, `puppet_template.json`, `palettes.json`, `ai_style.json` | `sprites/ai/workshop.json`, `sprites/ai/paint/<build>/`, `sprites/ai/face/<race>/`, `sprites/ai/puppet_template/` |
+| /workshop | **Character Workshop**: tabs Template → Race (figures per sex, Cut) → Lineup (every race's figures side by side) → Face (hair, faces) → Ramps | `studio/workshop.html`, `studio/js/workshop/`, `hdart/tools/character/` | `races.json`, `paint.json`, `face.json`, `puppet_template.json`, `palettes.json`, `ai_style.json` | `sprites/ai/workshop.json`, `sprites/ai/paint/<build>/`, `sprites/ai/face/<race>/`, `sprites/ai/puppet_template/` |
 | /items | **Item Workshop**: Items (settings, zone editor, Grip card, generate, candidates), Outfit | `studio/items.html`, `studio/js/workshop/`, `hdart/tools/items/` | `items.json`, `item_zones/` | `sprites/ai/items/<race>/state.json` + `<item>/<candidate>/` |
 | /editor | **Workshop Editor**: every layer of a painted puppet and what it wears (paint, bands, AI fix) | `studio/editor.html`, `studio/js/workshop/editor.js` | | the candidates above |
 | /dungeon | **Dungeon Forge**: sets of floors, walls, doors, props → room preview → export | `studio/dungeon.html`, `studio/js/dungeon/`, `hdart/tools/dungeon/`, `blender/mesh_template.py` | `dungeon_sets/<set>.json`, `dungeon_style.json`; `library/` | `sprites/dungeon/<set>/state.json` + `candidates/` |
@@ -72,8 +72,12 @@ moves to `archive/` (same relative paths; git-ignored). Dungeon spec saves keep 
 ## Using each tool (short)
 Design, pipeline steps and findings are in the tool's vault note; this is the click path.
 - **Character Workshop.** Template: drag joints and outline points over the approved unisex art, Save (validates the
-  spec), *Save & render preview*. Race: generate and approve the unisex front (the back is queued from it), then
-  **Paint** per sex (approve one per build). Face: hair and faces as layers, *Add to the set*. Ramps: skin / hair / eye
+  spec), *Save & render preview*. Race: per sex, generate the **figure** front, approve one (its backs are queued),
+  approve a back; **Lineup** shows every race's figures side by side at each race's Height, with the same approve
+  buttons, to settle the style across the cast first. Then **Cut the approved figure into a puppet** (the rig is
+  fitted to the figure; the candidate's "front cut / back cut" links show the joints and cut lines) and approve one
+  per build. The unisex mannequin is only the Template's reference art; **Paint** (FLUX paints the Template) is the
+  older route. Face: hair and faces as layers, *Add to the set*. Ramps: skin / hair / eye
   ramps per race (Monk presets, sliders), *Add this ramp to the set*. Touch-ups: **Edit** on a candidate opens the
   Workshop Editor. Export: `hdart puppet-export human`.
 - **Item Workshop.** Items tab: pick a piece, set slot / game item / kind (fitted or held) / materials, paint its zone

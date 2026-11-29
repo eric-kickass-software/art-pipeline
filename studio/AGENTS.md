@@ -6,7 +6,7 @@ reload). Repo-wide rules: `../AGENTS.md`.
 
 | Page | URL | Entry module | Modules |
 |---|---|---|---|
-| `workshop.html` | `/workshop` (Character Workshop; tab anchors `#template`, `#races`, `#face`, `#ramps`) | `js/workshop/character.js` | `template.js`, `races.js`, `face.js`, `ramps-tab.js` |
+| `workshop.html` | `/workshop` (Character Workshop; tab anchors `#template`, `#races`, `#lineup`, `#face`, `#ramps`) | `js/workshop/character.js` | `template.js`, `races.js`, `lineup.js`, `face.js`, `ramps-tab.js` |
 | `items.html` | `/items` (Item Workshop; `#items`, `#outfit`) | `js/workshop/items.js` | `zone.js`, `grip.js`, `outfit.js` |
 | `editor.html` | `/editor` (Workshop Editor; `?build=&paint=`, `?race=&layer=&id=`, `?race=&item=&id=` open a candidate) | `js/workshop/editor.js` | |
 | `dungeon.html` | `/dungeon` | `js/dungeon/main.js` | `families.js`, `image-panel.js`, `preview.js`, `group.js`, `library.js`, `util.js` |

@@ -1,0 +1,410 @@
+"""Puppet cut: an approved figure cut into puppet parts where it stands. The rig is fitted to the art, the art is never
+moved onto a rig, so a build keeps its own proportions, silhouette and line work, and the parts put back together in the
+rest pose are the approved image, pixel for pixel.
+
+  1. place     the figure on the paint canvas: feet on the base template's ground line, scaled to its height (x the
+               race's `height`)
+  2. fit       the base template's parts laid onto the figure bone by bone: torso and head first, then each limb as a
+               chain with one length scale and its own angles and widths (fit_view). Only the silhouette is read.
+  3. template  the build's own template from the fit (build_template): the base template's joints moved to the figure,
+               its outlines stretched along and across each bone. Same parts, same draw order, same joint names.
+  4. cut       every figure pixel gets one owner: the fitted shapes, grown through the art (labels). A part = its own
+               pixels + the hidden end its shape reaches under parts drawn over it (parts_from); that end is the only
+               thing left to paint: the torso's and head's by FLUX (puppet_paint.complete_pass), a limb's as a plain
+               rounded cap in the limb's own colour.
+
+    cut_view(spec, view, img, height)  -> Cut (template view, parts, visible masks, fit scores)
+    overlay(cut)                       -> the cut drawn over the figure, for review
+    cut(build, seed)                   -> a paint candidate (sprites/ai/paint/<build>/<id>/) from the build's approved
+                                          figure front + back: same folder layout as a painted one, with its own
+                                          template.json, so the editor, bands, faces and the export take it as it is
+"""
+import copy
+import json
+from dataclasses import dataclass, field
+
+import numpy as np
+from PIL import Image, ImageDraw
+
+from hdart.core import jobs, store
+from hdart.imaging import imageops
+from hdart.tools.character import mannequin_fit as mf, puppet_paint as ppt, puppet_template as pt, races, rig, workshop as ws
+
+FLAG = 0.8          # a part under this fit score is called out
+RING = 14           # canvas px around a template part, where the template says background, that should be free of art
+N_IN, N_RING = 400, 260   # points sampled per part: inside, ring
+TRIM = 1            # canvas px trimmed off the figure's edge (the outline's fade to white)
+D_HIDDEN = 0.6      # how far FLUX may repaint the hidden areas, which start in the part's own colour (the Paint step's 0.9
+                    # starts from clay)
+LIMB_SCALES = np.arange(0.6, 1.56, 0.08)
+W_STRAY = (0.05, 0.04, 0.02)   # cost of straying: |log length|, |log width / length|, |angle|
+LIMB_STRAY = 0.1                # cost of a limb's length scale straying from 1 (|log|): a silhouette rarely shows where a
+                                # straight limb bends, so without clear gain its joints stay in the template's proportion
+
+
+@dataclass
+class Fit:
+    """A template part laid on the figure: its joint t0 goes to m0, turned by `rot`, stretched by s_len along the bone
+    direction b and s_wid across it. Points are complex numbers (x + iy) in canvas px."""
+    t0: complex
+    m0: complex
+    b: complex
+    rot: float = 0.0
+    s_len: float = 1.0
+    s_wid: float = 1.0
+    score: float = 0.0
+
+    def to_art(self, c):
+        """Template points -> figure points."""
+        l = (np.asarray(c) - self.t0) * np.conj(self.b)
+        return self.m0 + (l.real * self.s_len + 1j * l.imag * self.s_wid) * self.b * np.exp(1j * self.rot)
+
+
+@dataclass
+class Cut:
+    view: str
+    V: dict                 # the build's template view (rig px)
+    rgb: np.ndarray         # the placed figure on white (N, N, 3)
+    fg: np.ndarray          # its pixels
+    shapes: dict            # {part: (rgba, guides, pivot)} rendered from V (the parametric shapes)
+    own: dict               # {part: bool mask} the figure pixels each part shows in the rest pose
+    alpha: dict             # {part: bool mask} own + the hidden end
+    fits: dict = field(default_factory=dict)
+    scores: dict = field(default_factory=dict)
+
+
+# ----------------------------------------------------------------------------- place
+
+def figure_box(parts: dict, order) -> tuple:
+    """(x0, y0, x1, y1) of the whole template figure on its canvas."""
+    a = np.any([parts[n][0][..., 3] > 127 for n in order], 0); ys, xs = np.nonzero(a)
+    return xs.min(), ys.min(), xs.max() + 1, ys.max() + 1
+
+
+def place(img: Image.Image, box: tuple, height: float = 1.0) -> tuple:
+    """The figure of `img` (on white) on the paint canvas: as tall as the template figure `box` x `height`, standing on
+    its ground line, centred on it. Returns (rgb on white, figure mask)."""
+    img = img.convert("RGB"); fg = mf.foreground(img)
+    fg = imageops.components(fg, max(200, int(fg.sum() * 0.01)))   # specks away from the figure don't frame it
+    ys, xs = np.nonzero(fg); x0, y0, x1, y1 = xs.min(), ys.min(), xs.max() + 1, ys.max() + 1
+    k = (box[3] - box[1]) * height / (y1 - y0)
+    w, h = max(1, round((x1 - x0) * k)), max(1, round((y1 - y0) * k))
+    art = img.crop((x0, y0, x1, y1)).resize((w, h), Image.LANCZOS)
+    m = Image.fromarray(np.where(fg[y0:y1, x0:x1], 255, 0).astype(np.uint8)).resize((w, h), Image.BILINEAR)
+    N = rig.N; px = round((box[0] + box[2]) / 2 - w / 2); py = box[3] - h
+    if py < 4:   # taller than the canvas has room for: the feet give way, never the head
+        py = 4
+    rgb = Image.new("RGB", (N, N), (255, 255, 255)); rgb.paste(art, (px, py))
+    mask = Image.new("L", (N, N), 0); mask.paste(m, (px, py))
+    a = imageops.erode_cross(np.asarray(mask) > 127, TRIM)
+    out = np.asarray(rgb).copy(); out[~a] = 255
+    return out, a
+
+
+# ----------------------------------------------------------------------------- fit
+
+def _sample(mask, n, rng):
+    ys, xs = np.nonzero(mask)
+    if len(xs) > n:
+        i = rng.choice(len(xs), n, replace=False); ys, xs = ys[i], xs[i]
+    return xs + 1j * ys
+
+
+def _ring(mask, figure, r):
+    """The band of r px around `mask` that the template figure leaves free (worked out on the part's own box)."""
+    ys, xs = np.nonzero(mask); H, W = mask.shape
+    y0, y1, x0, x1 = max(0, ys.min() - r - 2), min(H, ys.max() + r + 3), max(0, xs.min() - r - 2), min(W, xs.max() + r + 3)
+    out = np.zeros_like(mask); out[y0:y1, x0:x1] = imageops.grow(mask[y0:y1, x0:x1], r) & ~figure[y0:y1, x0:x1]
+    return out
+
+
+def _scores(t0, b, inside, ring, fg, m0, rot, s_len, s_wid):
+    """Scores of a batch of placements (arrays of equal length): the part's inside on art, the ring beside it free."""
+    K = len(rot); out = np.zeros(K); H, W = fg.shape
+    li = (inside - t0) * np.conj(b); lr = (ring - t0) * np.conj(b)
+    def on(l, k):
+        a = m0[k, None] + (l.real[None] * s_len[k, None] + 1j * l.imag[None] * s_wid[k, None]) * (b * np.exp(1j * rot[k]))[:, None]
+        x = np.round(a.real).astype(np.int32); y = np.round(a.imag).astype(np.int32)
+        ok = (x >= 0) & (y >= 0) & (x < W) & (y < H)
+        return (ok & fg[np.clip(y, 0, H - 1), np.clip(x, 0, W - 1)]).mean(1)
+    for i in range(0, K, 4000):
+        k = slice(i, min(K, i + 4000))
+        ins = on(li, k) if len(li) else 1.0
+        rg = 1 - on(lr, k) if len(lr) else 1.0
+        out[k] = 0.65 * ins + 0.35 * rg
+    return out
+
+
+def _best(t0, b, inside, ring, fg, m0, shifts, rots, lens, wids, ref=1.0):
+    """The best placement on a grid: joint shifts (px), angles, lengths, widths (width as a factor of the length).
+    Straying from the reference scale `ref` and from upright costs a little, so featureless art stays put."""
+    sh = np.array([complex(dx, dy) for dx in shifts for dy in shifts])
+    g = np.stack(np.meshgrid(np.arange(len(sh)), rots, lens, wids, indexing="ij"), -1).reshape(-1, 4)
+    m = m0 + sh[g[:, 0].astype(int)]; rot = g[:, 1]; sl = g[:, 2]; sw = g[:, 2] * g[:, 3]
+    raw = _scores(t0, b, inside, ring, fg, m, rot, sl, sw)
+    v = raw - W_STRAY[0] * np.abs(np.log(sl / ref)) - W_STRAY[1] * np.abs(np.log(g[:, 3])) - W_STRAY[2] * np.abs(rot)
+    i = int(np.argmax(v))
+    return Fit(t0, m[i], b, float(rot[i]), float(sl[i]), float(sw[i]), float(raw[i])), float(v[i])
+
+
+def _refine(f, inside, ring, fg, ref=1.0, shift=4):
+    """A finer grid around a placement."""
+    sh = range(-shift, shift + 1, 2) if shift else (0,)
+    out, _ = _best(f.t0, f.b, inside, ring, fg, f.m0, sh, f.rot + np.radians(np.arange(-5, 5.1, 1.25)),
+                   f.s_len * np.array([0.96, 1.0, 1.04]), (f.s_wid / f.s_len) * np.array([0.88, 0.94, 1.0, 1.06, 1.12]), ref)
+    return out
+
+
+def fit_view(V: dict, parts: dict, fg: np.ndarray, seed: int = 7) -> dict:
+    """{part: Fit}: the template view V (its rendered `parts` on the paint canvas) laid on the figure mask fg."""
+    rng = np.random.default_rng(seed); S = parts[V["order"][0]][0].shape[0] / rig.PX
+    masks = {n: parts[n][0][..., 3] > 127 for n in V["order"]}; figure = np.any(list(masks.values()), 0)
+    pin = {n: _sample(m, N_IN, rng) for n, m in masks.items()}
+    prg = {n: _sample(_ring(m, figure, RING), N_RING, rng) for n, m in masks.items()}
+    J = lambda name: complex(*(np.array(rig.joint(V, name), float) * S))
+    unit = lambda z: z / (abs(z) or 1.0)
+    out = {}
+    # torso: around the pelvis, its own height and width
+    t = J("pelvis"); b = unit(J("neck") - t)
+    f, _ = _best(t, b, pin["torso"], prg["torso"], fg, t, range(-36, 37, 6), np.radians(np.arange(-15, 16, 5)),
+                 np.arange(0.7, 1.36, 0.05), np.arange(0.7, 1.61, 0.1))
+    out["torso"] = _refine(f, pin["torso"], prg["torso"], fg)
+    # head: from the neck, one scale (its outline comes from the art anyway)
+    t = J("neck"); m0 = out["torso"].to_art(t)
+    f, _ = _best(t, 1j, pin["head"], prg["head"], fg, m0, range(-36, 37, 6), np.radians(np.arange(-20, 21, 5)),
+                 np.arange(0.6, 1.41, 0.05), (1.0,))
+    out["head"] = _refine(f, pin["head"], prg["head"], fg)
+    # limbs: a chain with one length scale; each segment its own angle and width, the hand a little freedom in length
+    for k in sorted({n.split(".")[0] for n in V["limbs"]}):
+        names = [f"{k}.{s}" for s in ("upper", "lower", "hand")]
+        bone = {n: (J(V["limbs"][n]["from"]), J(V["limbs"][n]["to"])) for n in names}
+        best = None
+        for s in LIMB_SCALES:
+            chain, total = {}, 0.0; parent = out["torso"]
+            for n in names:
+                t0, t1 = bone[n]; seg = n.split(".")[1]
+                f, v = _best(t0, unit(t1 - t0), pin[n], prg[n], fg, parent.to_art(t0),
+                             (0,) if seg == "lower" else (range(-12, 13, 6) if seg == "upper" else range(-6, 7, 6)),
+                             np.radians(np.arange(-132, 133, 6)) if seg == "hand" else np.radians(np.arange(-72, 73, 6)),
+                             s * np.array([0.85, 1.0, 1.18]) if seg == "hand" else (s,), (0.7, 0.9, 1.15, 1.45), ref=s)
+                chain[n] = f; total += v; parent = f
+            total -= LIMB_STRAY * abs(np.log(s))
+            if best is None or total > best[0]:
+                best = (total, chain, s)
+        _, chain, s = best; parent = was = out["torso"]
+        for n in names:   # refine down the chain, each child re-hung on its refined parent (keeping its joint's slide)
+            f = chain[n]; slide = f.m0 - was.to_art(f.t0)
+            g = _refine(Fit(f.t0, parent.to_art(f.t0) + slide, f.b, f.rot, f.s_len, f.s_wid), pin[n], prg[n], fg, ref=s,
+                        shift=0 if n.endswith(".lower") else 4)
+            out[n] = g; was = f; parent = g
+    return out
+
+
+# ----------------------------------------------------------------------------- the build's template
+
+def build_template(V: dict, fits: dict, S: float) -> dict:
+    """The build's template view: V with its joints moved onto the figure (fits are in canvas px, S canvas px per rig
+    px) and its outlines stretched as fitted. Limb outlines stay in their bone's frame; joint caps stay round."""
+    out = copy.deepcopy(V)
+    rg = lambda z: [round(float(z.real) / S, 1), round(float(z.imag) / S, 1)]
+    cx = lambda p: complex(p[0], p[1]) * S
+    for k in sorted({n.split(".")[0] for n in V["limbs"]}):
+        up, lo, hd = fits[f"{k}.upper"], fits[f"{k}.lower"], fits[f"{k}.hand"]; j = V["joints"][k]
+        new = {"pivot": up.m0, "mid": up.to_art(cx(j["mid"])), "end": hd.m0, "tip": hd.to_art(cx(j["tip"]))}
+        out["joints"][k] = {n: rg(z) for n, z in new.items()}
+        out["joints"][k]["R"] = round(float(j["R"]) * up.s_wid, 1)
+        for seg, a, b_ in (("upper", "pivot", "mid"), ("lower", "mid", "end"), ("hand", "end", "tip")):
+            f = fits[f"{k}.{seg}"]; L0 = abs(cx(j[b_]) - cx(j[a])) or 1.0; L1 = abs(new[b_] - new[a]) or 1.0
+            cap = L0 * f.s_wid / L1   # a cap's reach past its joint follows the width, so it stays round
+            pts = []
+            for t, n in V["limbs"][f"{k}.{seg}"]["points"]:
+                t2 = t * cap if t < 0 else (1 + (t - 1) * cap if t > 1 else t)
+                pts.append([round(float(t2), 3), round(float(n) * f.s_wid, 1)])
+            out["limbs"][f"{k}.{seg}"]["points"] = pts
+    tor, head = fits["torso"], fits["head"]
+    out["joints"]["neck"] = rg(head.m0); out["joints"]["pelvis"] = rg(tor.m0)
+    out["joints"]["crotch"] = rg(tor.to_art(cx(V["joints"]["crotch"])))
+    out["shapes"]["torso"]["points"] = [rg(tor.to_art(cx(p))) for p in V["shapes"]["torso"]["points"]]
+    out["shapes"]["head"]["points"] = [rg(head.to_art(cx(p))) for p in V["shapes"]["head"]["points"]]
+    fc = V["shapes"]["head"].get("face")
+    if fc:
+        out["shapes"]["head"]["face"] = {"eyes": [rg(head.to_art(cx(p))) for p in fc["eyes"]], "mouth": rg(head.to_art(cx(fc["mouth"]))),
+                                         "center": [rg(head.to_art(cx(p))) for p in fc["center"]]}
+    w = V["seams"]["waist"]
+    out["seams"]["waist"] = {"y": rg(tor.to_art(cx([V["joints"]["pelvis"][0], w["y"]])))[1], "bow": w.get("bow", 0.18)}
+    return out
+
+
+# ----------------------------------------------------------------------------- cut
+
+def labels(order, shapes: dict, fg: np.ndarray) -> np.ndarray:
+    """Every figure pixel's part (index into `order`, -1 = background): the build's template shapes, later parts in the
+    draw order winning where they overlap, grown through the art until all of it has an owner (ears, bulk, toes)."""
+    lab = np.full(fg.shape, -1, np.int16)
+    for i, n in enumerate(order):
+        lab[fg & (shapes[n][0][..., 3] > 127)] = i
+    for _ in range(600):
+        todo = fg & (lab < 0)
+        if not todo.any():
+            break
+        new = lab.copy()
+        for ax, sh in ((0, 1), (0, -1), (1, 1), (1, -1)):
+            r = np.roll(lab, sh, ax); take = todo & (new < 0) & (r >= 0); new[take] = r[take]
+        if (new == lab).all():
+            break
+        lab = new
+    return lab
+
+
+def parts_from(order, shapes: dict, lab: np.ndarray) -> tuple:
+    """(own, alpha) masks per part. A part shows its own pixels; its shape may reach on under the parts drawn over it
+    (the hidden end, painted later), never over the ones drawn before it: put together, the parts are the figure."""
+    own = {n: lab == i for i, n in enumerate(order)}; alpha = {}
+    for i, n in enumerate(order):
+        above = lab > i
+        alpha[n] = own[n] | ((shapes[n][0][..., 3] > 127) & above)
+    return own, alpha
+
+
+def cut_view(spec: dict, view: str, img: Image.Image, height: float = 1.0) -> Cut:
+    """Fit and cut one view of a figure (CPU only). `spec` is the base template."""
+    V0 = spec["views"][view]; order = V0["order"]; S = rig.S
+    base = pt.render(spec, view, S)
+    rgb, fg = place(img, figure_box(base, order), height)
+    fits = fit_view(V0, base, fg)
+    V = build_template(V0, fits, S)
+    one = copy.deepcopy(spec); one["views"] = {view: V}
+    shapes = pt.render(one, view, S)
+    lab = labels(order, shapes, fg)
+    own, alpha = parts_from(order, shapes, lab)
+    return Cut(view, V, rgb, fg, shapes, own, alpha, fits, {n: round(f.score, 2) for n, f in fits.items()})
+
+
+def rebuilt_error(cut: Cut) -> float:
+    """Share of the figure's pixels the parts' visible areas don't give back (0 = the cut loses nothing)."""
+    got = np.any(list(cut.own.values()), 0)
+    return float((cut.fg & ~got).sum() / max(1, cut.fg.sum()))
+
+
+COLOURS = [(230, 60, 60), (60, 130, 230), (240, 160, 30), (150, 70, 210), (30, 170, 130), (220, 90, 170), (120, 150, 40)]
+
+
+def overlay(cut: Cut, hidden: bool = True) -> Image.Image:
+    """The cut drawn over the figure for review: each part's own pixels tinted, hidden ends hatched lighter, the fitted
+    shapes' outlines, bones and joints."""
+    order = cut.V["order"]; im = cut.rgb.astype(float); S = rig.S
+    edge = lambda m: m & ~(np.roll(m, 1, 0) & np.roll(m, -1, 0) & np.roll(m, 1, 1) & np.roll(m, -1, 1))
+    for i, n in enumerate(order):
+        c = np.array(COLOURS[i % len(COLOURS)], float)
+        im[cut.own[n]] = im[cut.own[n]] * 0.55 + c * 0.45
+    for i, n in enumerate(order):
+        c = np.array(COLOURS[i % len(COLOURS)], float)
+        if hidden:
+            h = cut.alpha[n] & ~cut.own[n]; yy, xx = np.mgrid[:h.shape[0], :h.shape[1]]
+            im[h & ((xx + yy) % 6 < 2)] = c
+        im[edge(cut.shapes[n][0][..., 3] > 127)] = c * 0.6
+    out = Image.fromarray(np.clip(im, 0, 255).astype(np.uint8)); d = ImageDraw.Draw(out)
+    for n, L in cut.V["limbs"].items():
+        a, b = rig.joint(cut.V, L["from"]) * S, rig.joint(cut.V, L["to"]) * S
+        d.line([tuple(a), tuple(b)], fill=(20, 20, 20), width=3)
+        for q in (a, b):
+            d.ellipse([q[0] - 6, q[1] - 6, q[0] + 6, q[1] + 6], fill=(255, 255, 255), outline=(20, 20, 20), width=2)
+    nk, pv = rig.joint(cut.V, "neck") * S, rig.joint(cut.V, "pelvis") * S
+    d.line([tuple(nk), tuple(pv)], fill=(20, 20, 20), width=3)
+    for q in (nk, pv):
+        d.ellipse([q[0] - 7, q[1] - 7, q[0] + 7, q[1] + 7], fill=(255, 220, 0), outline=(20, 20, 20), width=2)
+    return out
+
+
+# ----------------------------------------------------------------------------- the candidate
+
+def figure_tint(rgb: np.ndarray, fg: np.ndarray) -> tuple:
+    """(dark, light) of a figure's colours: the medians of its darkest and lightest quarter, outline left out. The
+    hidden ends start from it."""
+    c = rgb[fg].astype(int); c = c[(c.sum(1) > 150) & (c.min(1) < 215)]
+    if not len(c):
+        return (150, 92, 66), (232, 176, 138)
+    lum = c.sum(1); lo, hi = np.percentile(lum, (25, 75))
+    return tuple(int(x) for x in np.median(c[lum <= lo], 0)), tuple(int(x) for x in np.median(c[lum >= hi], 0))
+
+
+def part_tint(rgb: np.ndarray, own: np.ndarray, hidden: np.ndarray, fallback: tuple) -> tuple:
+    """(dark, light) for a part's hidden end: around the colour of its own pixels beside that end (outline left out),
+    so a thigh starts as thigh and a green arm as green; `fallback` when there are too few."""
+    near = own & imageops.grow(hidden, 40) if hidden.any() else own
+    c = rgb[near].astype(int); c = c[c.sum(1) > 300]
+    if len(c) < 60:
+        return fallback
+    base = np.median(c, 0)
+    return tuple(int(x) for x in base * 0.74), tuple(int(min(255, x)) for x in base * 1.08)
+
+
+def figures(build: str) -> dict:
+    """{view: path} of a build's approved figure front and back; raises when one is missing."""
+    s = ws.load_state(); out = {}
+    for v in ("front", "back"):
+        f = races.approved(s, build, v)
+        if not f or not (ws.ai_dir() / f).exists():
+            raise ValueError(f"{build} has no approved {v} figure yet (Race tab, or the Lineup).")
+        out[v] = ws.ai_dir() / f
+    return out
+
+
+def cut(build: str, seed: int = 1, blank: bool = True) -> str:
+    """Cut a build's approved figure (front + back) into a paint candidate; returns its id. Per view: fit + cut on the
+    CPU, then one FLUX pass paints the hidden ends. With `blank`, the front head's face is taken off first
+    (puppet_paint.blank_head), since faces are their own layers (Face tab); figure_<view>.png keeps the approved art."""
+    race, sex = build.split(".", 1); src = figures(build)
+    spec = pt.load(); S = rig.S; P = ppt.composed(build)
+    height = float(races.races_doc()["races"][race].get("height", 1.0))
+    cid, d = store.new(ppt.out_dir(build), seed); (d / "parts").mkdir()
+    out_spec = copy.deepcopy(spec); fit = {}; prompts = {}
+    out_spec["from"] = {"build": build, "fitted": True, **{v: ws.rel(p) for v, p in src.items()}}
+    try:
+        for i, view in enumerate(("front", "back")):
+            store.progress(d, 1 + 2 * i, 5, f"fitting the rig to the figure ({view})", seed)
+            c = cut_view(spec, view, Image.open(src[view]), height)
+            V = c.V; order = V["order"]; out_spec["views"][view] = V; fit[view] = c.scores
+            overlay(c).save(d / f"cut_{view}.png"); Image.fromarray(c.rgb).save(d / f"figure_{view}.png")
+            ramp = figure_tint(c.rgb, c.fg); parts, inits = {}, {}
+            for n in order:
+                a = np.where(c.alpha[n], 255, 0).astype(np.uint8)
+                sh = c.shapes[n][0].copy(); sh[..., 3] = 255
+                ini = ppt.tinted(sh, part_tint(c.rgb, c.own[n], c.alpha[n] & ~c.own[n], ramp))
+                ini[..., 3] = a; ini[c.own[n], :3] = c.rgb[c.own[n]]; inits[n] = ini
+                h = c.shapes[n][0].copy(); h[..., 3] = a; parts[n] = (h,) + tuple(c.shapes[n][1:])
+            px = c.rgb
+            store.progress(d, 2 + 2 * i, 5, f"hidden ends ({view})", seed)
+            if blank and view == "front":
+                px = ppt.blank_head(parts, out_spec, px, P["blank"], seed, f"{build}_{cid}_blank")
+                Image.fromarray(px).save(d / "blank_front.png")
+            csheet, raw = ppt.complete_pass(order, ppt.layout(parts, order, V), inits, px, c.own, P[view]["complete"], seed,
+                                            f"{build}_{cid}_{view}_cmp", [d / f"figure_{view}.png"], denoise=D_HIDDEN)
+            csheet.save(d / f"sheet_{view}.png")
+            for n in order:   # a limb's hidden end is a plain rounded cap in its own colour: FLUX likes to draw those as
+                if "." in n:  # flesh-coloured cut surfaces. The torso and head keep FLUX's paint (cloth carries on there)
+                    hid = c.alpha[n] & ~c.own[n]; raw[n][hid, :3] = inits[n][hid, :3]
+            clean = {n: ppt.main_piece(ppt.clear_white(raw[n])) for n in order}; zones = ppt.joint_zones(V, clean)
+            (d / "parts" / view).mkdir(exist_ok=True); (d / "template" / view).mkdir(parents=True, exist_ok=True)
+            for n in order:
+                o = ppt.outline(clean[n], zones[n])              # an even line around the painted hidden ends only:
+                keep = c.own[n] & (clean[n][..., 3] > 127)       # the figure's own pixels stay as approved
+                o[keep] = clean[n][keep]
+                Image.fromarray(o).save(d / "parts" / view / f"{n}.png")
+                Image.fromarray(parts[n][0]).save(d / "template" / view / f"{n}.png")
+            prompts[view] = {"complete": P[view]["complete"]}
+        store.write_meta(d, "paint", seed=seed, prompts=prompts, inputs={v: ws.rel(p) for v, p in src.items()},
+                         params={"cut": True, "height": height, "blank": blank}, build=build, fit=fit,
+                         template_edited=spec.get("edited"), template_made=spec.get("made"))
+        (d / "template.json").write_text(json.dumps(out_spec, indent=1), encoding="utf-8")
+        store.progress(d, 5, 5, "walk previews + skin bands", seed)
+        ppt.render_previews(d, out_spec); ppt.bake_bands(build, cid)
+    except Exception as e:
+        store.progress(d, 0, 5, "failed", seed, str(e)); raise
+    (d / "progress.json").unlink(missing_ok=True)
+    return cid
+
+
+@jobs.kind("cut")   # an approved figure -> a paint candidate
+def _job_cut(a):
+    return cut(a["build"], int(a.get("seed", 1)), bool(a.get("blank", True)))

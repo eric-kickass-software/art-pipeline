@@ -12,6 +12,7 @@
   <h1 id="appTitle">Character Workshop</h1>
   <button class="tab on" data-t="template" data-app="character">Template</button>
   <button class="tab" data-t="races" data-app="character">Race</button>
+  <button class="tab" data-t="lineup" data-app="character">Lineup</button>
   <button class="tab" data-t="face" data-app="character">Face</button>
   <button class="tab" data-t="ramps" data-app="character">Ramps</button>
   <button id="jobsBtn">Queue: idle</button>
@@ -30,6 +31,9 @@
 
   <!-- RACES -->
   <section id="races" class="on">
+    <p class="hint"><b>Male and female:</b> each has a <b>figure</b> (front, then back), drawn freely in the shared style with the
+      race's own body shape. Approve them here or side by side in the <b>Lineup</b> tab, then <b>cut</b> the approved pair into the
+      puppet: the rig is fitted to the figure, so nothing is forced into the Template's shape.</p>
     <p class="hint">A race has three builds: <b>unisex</b>, <b>male</b> and <b>female</b>. Each row has its <b>body text</b> and the
       <b>Paint</b> step, which paints the Template's parts as that build; the unisex row also has the A-pose <b>mannequin</b>, the reference
       art the Template is measured from. Every prompt is next to the button it drives; the wording shared by all races is in
@@ -42,6 +46,8 @@
       <div class="row"><label>Starts from</label><select id="raceFrom" style="max-width:160px"></select>
         <span class="hint">another race's approved unisex, edited (shared proportions)</span></div>
       <div class="row" id="raceFromRow"><label>Edit</label><textarea id="raceFromEdit" rows="2" style="flex:1"></textarea></div>
+      <div class="row"><label>Height</label><input id="raceHeight" type="number" step="0.05" min="0.4" max="1.3" style="max-width:80px">
+        <span class="hint">1 = the Template figure's height; a dwarf might be 0.8. Sets how tall the race stands in the Lineup and how big its puppet is cut.</span></div>
       <div class="row"><button class="primary" id="raceSave">Save race</button><span class="hint" id="raceStatus"></span></div>
       <div class="row"><label>Skin tones</label><div id="raceRampList" class="chips" style="flex:1"></div><button id="raceRamps">Edit in Ramps →</button></div></div>
     <details class="card" id="racePrompts"><summary><b>Shared prompts</b> <span class="hint">(every race and gender: style descriptors, mannequin pose, paint wording; each gender's body text is in its row below)</span></summary>
@@ -69,6 +75,19 @@
       <div class="row"><button class="primary" id="ppSave">Save paint wording</button><span class="hint" id="ppStatus"></span></div>
     </details>
     <div id="raceGrid"></div>
+  </section>
+
+  <!-- LINEUP -->
+  <section id="lineup">
+    <p class="hint">The <b>lineup</b>: every race's male and female <b>figure</b>, front and back, at the race's height on one ground line.
+      Dial in the style here across the whole cast before anything is cut: the wording is the Race tab's (traits, description, body and
+      clothes per gender, shared style groups and pose), each figure is its own text-to-image, each back an edit of its approved front.
+      Flip through a cell's candidates with ◀ ▶ and approve the keepers; approving a front queues its backs.</p>
+    <div class="card"><div class="row"><label>Candidates</label><input id="luN" type="number" value="2" min="1" max="8" style="max-width:70px">
+      <label>Seed</label><input id="luSeed" type="number" value="1" style="max-width:90px">
+      <button class="primary" id="luFronts">Queue missing fronts</button><button id="luBacks">Queue missing backs</button>
+      <span class="hint" id="luStatus"></span></div></div>
+    <div id="luGrid"></div>
   </section>
 
   <!-- MANNEQUINS -->

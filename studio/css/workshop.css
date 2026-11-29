@@ -201,3 +201,11 @@ table.board tr.slot td { color:var(--accent); font-size:11px; text-transform:upp
 .itcimgs img.paint { background:#fff; }
 .itwalk { display:flex; gap:8px; flex-wrap:wrap; } .itwalk figure, #ofOut figure { margin:4px 0 0; } .itwalk img { width:200px; }
 .itwalk figcaption, #ofOut figcaption { color:var(--muted); font-size:11px; }
+
+/* Lineup tab: figures at their race's height on one ground line */
+.lutable { border-collapse:separate; border-spacing:8px 10px; }
+.lutable th { font-weight:normal; color:var(--muted); font-size:12px; padding:0 6px; }
+.lustage { position:relative; overflow:hidden; background:#fff; border:2px solid transparent; border-radius:6px; }
+.lustage.on { border-color:var(--ok); }
+.lustage > i { position:absolute; left:8px; right:8px; bottom:9px; border-top:1px dashed #b9bcc4; }
+.lucell button { padding:2px 8px; font-size:12px; width:auto; }

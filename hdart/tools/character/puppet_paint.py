@@ -242,10 +242,15 @@ def layout(parts, order, V):
             reg |= m; place[n] = (px, py)
         if ok:
             break
-    if not ok:   # still touching at the widest push (pieces sharing a centre, e.g. a boot's shin and foot): one row
-        x, place = 0, {}
-        for n in order:
-            place[n] = (x, 0); x += crops[n][2] - crops[n][0] + 2 * GAP
+    if not ok:   # still touching at the widest push (pieces sharing a centre, e.g. a boot's shin and foot, or a cut
+        size = {n: (crops[n][2] - crops[n][0] + 2 * GAP, crops[n][3] - crops[n][1] + 2 * GAP) for n in order}   # figure's
+        wide = max(max(w for w, _ in size.values()), 1.15 * float(np.sqrt(sum(w * h for w, h in size.values()))))   # parts):
+        x = y = tall = 0; place = {}                                                 # rows that make a square-ish sheet,
+        for n in order:                                                              # so every piece stays as big as it can
+            w, h = size[n]
+            if x and x + w > wide:
+                x, y, tall = 0, y + tall, 0
+            place[n] = (x, y); x += w; tall = max(tall, h)
     X0 = min(place[n][0] for n in order); Y0 = min(place[n][1] for n in order)
     X1 = max(place[n][0] + crops[n][2] - crops[n][0] for n in order); Y1 = max(place[n][1] + crops[n][3] - crops[n][1] for n in order)
     k = min((SHEET - 2 * MARGIN) / (X1 - X0), (SHEET - 2 * MARGIN) / (Y1 - Y0))
@@ -360,7 +365,9 @@ def blank_head(parts, spec_, fig_px, prompt, seed, tag):
     return np.clip(px * (1 - soft) + painted * soft, 0, 255).astype(np.uint8)
 
 
-def complete_pass(order, lay, inits, fig_px, vis, prompt, seed, tag, refs=()):
+def complete_pass(order, lay, inits, fig_px, vis, prompt, seed, tag, refs=(), denoise=None):
+    """The hidden areas of every part painted on the exploded sheet (`denoise` defaults to D_COMPLETE); the visible
+    pixels (`vis`) stay exactly `fig_px`. Returns (the painted sheet, {part: RGBA})."""
     filled = {}
     for n in order:
         rgba = inits[n].copy(); v_ = vis[n] & (rgba[..., 3] > 127)
@@ -372,7 +379,7 @@ def complete_pass(order, lay, inits, fig_px, vis, prompt, seed, tag, refs=()):
         hid = np.where((inits[n][..., 3] > 127) & ~vis[n], 255, 0).astype(np.uint8)
         hm[py:py + h, px:px + w] |= np.asarray(Image.fromarray(hid[y0:y1, x0:x1]).resize((w, h), Image.NEAREST)) > 0
     hm = np.asarray(Image.fromarray(np.where(hm, 255, 0).astype(np.uint8)).filter(ImageFilter.MaxFilter(7))) > 0
-    painted = run_pass(sheet, hm, prompt, seed, D_COMPLETE, tag, refs)
+    painted = run_pass(sheet, hm, prompt, seed, denoise or D_COMPLETE, tag, refs)
     out = {}
     for n in order:   # visible pixels stay exactly the figure's; the hidden ones come from the completion
         done = unsheet_one(painted, filled[n], lay, n)

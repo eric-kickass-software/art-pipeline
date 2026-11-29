@@ -3,10 +3,14 @@ Workshop Editor's puppet, hair and face layers, for the Studio pages and agents.
 
 The Character Workshop makes each race's puppet (the modules have the how):
   - Template (hdart/tools/character/puppet_template.py): the rig every puppet is painted on (parts, joints, draw order).
-  - Races (hdart/tools/character/races.py): races.json, and per race a unisex mannequin (front, then back) that sets the
-    look.
-  - Paint (hdart/tools/character/puppet_paint.py): FLUX paints the template per build ("<race>.<sex>") into per-part
-    layers with cel bands; the approved paint is what puppet-export ships to the game.
+  - Races (hdart/tools/character/races.py): races.json; per race a unisex mannequin (the Template's reference art) and
+    a male and a female figure (front, then back). The approved figures are the lineup (character.lineup): the style
+    and the body shapes of the whole cast, judged together.
+  - Cut (hdart/tools/character/puppet_cut.py): an approved figure cut into per-part layers where it stands; the rig is
+    fitted to the figure, so each build keeps its own shape. The result is a Paint candidate.
+  - Paint (hdart/tools/character/puppet_paint.py): the older route, FLUX paints the template per build
+    ("<race>.<sex>") into per-part layers with cel bands. The approved paint (cut or painted) is what puppet-export
+    ships to the game.
   - Face (hdart/tools/character/puppet_face.py): racial hair and faces, painted on the approved puppet and kept as sets
     per race.
   - Ramps (hdart/imaging/palette.py, specs/palettes.json; skin keying in hdart/imaging/levels.py): the colour ramps of
@@ -14,9 +18,9 @@ The Character Workshop makes each race's puppet (the modules have the how):
 Candidates: Paint in sprites/ai/paint/<build>/<id>/, hair and faces in sprites/ai/face/<race>/<kind>/<id>/,
 mannequins as PNGs in sprites/ai/candidates/<build>/_base/ (named by `file`, their path under sprites/ai/).
 
-Typical flow: character.race → character.generate_mannequin (front) → jobs.wait → character.approve_mannequin (queues
-the back) → character.generate_paint → jobs.wait → character.paint_state → character.approve_paint → hair and faces
-the same way (character.generate_face, character.set_face).
+Typical flow: character.lineup → character.generate_mannequin (sex male / female, front) → jobs.wait →
+character.approve_mannequin (queues the back) → approve the back → character.cut → jobs.wait → character.paint_state →
+character.approve_paint → hair and faces the same way (character.generate_face, character.set_face).
 
 Every function here is an op (hdart/core/ops.py): GET /api/ops lists them, POST /api/op/character.<action> calls one
 (GET for read-only ones). LEGACY maps the page's older /api/ws/<action> routes onto them.
@@ -113,9 +117,16 @@ def measure_template(build: str = "human.unisex") -> dict:
 
 @ops.op("character.race", read_only=True)
 def race(race: str) -> dict:
-    """The Race tab: races.json (spec.races) and the race's unisex mannequin per facing (candidates, approval,
-    stale flags)."""
+    """The Race tab: races.json (spec.races) and, per sex, the race's mannequin (unisex) or figure (male, female) per
+    facing (candidates, approval, stale flags)."""
     return _races().race_state(race)
+
+
+@ops.op("character.lineup", read_only=True)
+def lineup() -> dict:
+    """The lineup: every race x male / female x front / back figure (candidates newest first, the approved one, each
+    image's figure box) and each race's height, for judging the style across the whole cast."""
+    return _races().lineup()
 
 
 @ops.op("character.save_races")
@@ -126,11 +137,12 @@ def save_races(spec: dict) -> dict:
 
 @ops.op("character.generate_mannequin", queues="race")
 def generate_mannequin(race: str, facing: str, sex: str = "unisex", n: int = 4, seed: int = 1) -> dict:
-    """Queue n mannequin candidates of a race for one facing (approve a front before making the back).
-    Returns {"job": id}.
+    """Queue n mannequin (unisex) or figure (male, female) candidates of a race for one facing (approve a front
+    before making the back). Returns {"job": id}.
 
     Args:
-        sex: the build's sex (only the unisex has a mannequin)
+        sex: the build's sex: unisex = the Template's reference mannequin; male / female = the build's figure, which
+            character.cut turns into its puppet
     """
     a = {"race": race, "sex": sex, "facing": facing, "n": n, "seed": seed}
     return {"job": jobs.enqueue("race", a, f"{race} · {sex} · {facing}")["id"]}
@@ -205,6 +217,20 @@ def generate_paint(build: str, n: int = 1, seed: int = 1) -> dict:
     """Queue n Paint candidates of a build (FLUX paints the template from the race's mannequin). Returns {"job": id}."""
     race, sex = _sex(build)
     return {"job": jobs.enqueue("paint", {"build": build, "n": n, "seed": seed}, f"{race} · {sex} · paint")["id"]}
+
+
+@ops.op("character.cut", queues="cut")
+def cut(build: str, seed: int = 1, blank: bool = True) -> dict:
+    """Queue cutting a build's approved figure (front + back) into a Paint candidate: the rig is fitted to the figure,
+    its pixels become the parts as they are, FLUX only paints the hidden joint ends. Returns {"job": id}.
+
+    Args:
+        blank: take the face off the front head (faces are their own layers, Face tab)
+    """
+    race, sex = _sex(build)
+    from hdart.tools.character import puppet_cut
+    puppet_cut.figures(build)   # both views approved, or say which one is missing
+    return {"job": jobs.enqueue("cut", {"build": build, "seed": seed, "blank": blank}, f"{race} · {sex} · cut")["id"]}
 
 
 @ops.op("character.approve_paint")

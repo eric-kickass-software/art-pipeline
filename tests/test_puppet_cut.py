@@ -1,0 +1,115 @@
+"""Puppet cut (hdart.tools.character.puppet_cut): a figure cut into parts where it stands, the rig fitted to it. No GPU: the
+figure is drawn from the template (thicker limbs, one arm swung, a long ear), and the full cut runs on the fake ComfyUI.
+Run: uv run python tests/test_puppet_cut.py"""
+import fixture_specs  # noqa: F401  (HD_SPECS: a copy of tests/fixtures/specs; before any hdart import)
+import json, os, shutil, tempfile
+from pathlib import Path
+import numpy as np
+from PIL import Image
+from hdart.imaging import imageops
+import hdart.tools.character.workshop as ws
+from hdart.tools.character import puppet_cut as pc, puppet_paint as ppt, puppet_template as pt, races, rig
+
+tmp = Path(tempfile.mkdtemp())
+os.environ["HD_DATA"] = str(tmp)
+spec = pt.load(); S = rig.S; N = rig.N
+
+
+def figure(view, swing_deg=18, grow=6, ear=True):
+    """A stand-in figure on white, 1024 px: the template's parts in a flat skin tone with a dark outline, the limbs
+    `grow` px thicker, armB swung, an ear sticking out of the head."""
+    V = spec["views"][view]; parts = pt.render(spec, view, S); order = V["order"]
+    piv = complex(*(np.array(rig.joint(V, V["limbs"]["armB.upper"]["from"]), float) * S)); rot = np.exp(1j * np.radians(swing_deg))
+    yy, xx = np.mgrid[:N, :N]; c = xx + 1j * yy; sil = np.zeros((N, N), bool)
+    for n in order:
+        q = (c - piv) / rot + piv if n.startswith("armB") else c
+        x = np.clip(np.round(q.real).astype(int), 0, N - 1); y = np.clip(np.round(q.imag).astype(int), 0, N - 1)
+        m = (parts[n][0][..., 3] > 127)[y, x]
+        sil |= imageops.grow(m, grow) if "." in n else m
+    if ear:
+        ys, xs = np.nonzero(parts["head"][0][..., 3] > 127); cy = int((ys.min() + ys.max()) / 2)
+        sil[cy:cy + 30, xs.max() - 80:xs.max() + 70] = True   # from well inside the head, so it is attached
+    art = np.full((N, N, 3), 255, np.uint8); art[sil] = (120, 170, 90); art[sil & ~imageops.erode_cross(sil, 4)] = (30, 30, 30)
+    return Image.fromarray(art).resize((1024, 1024), Image.LANCZOS), V
+
+
+# ---- one view: nothing is lost, every pixel has one owner, hidden ends only under parts drawn later
+img, V0 = figure("front")
+cut = pc.cut_view(spec, "front", img)
+order = cut.V["order"]
+assert order == V0["order"] and set(cut.V["joints"]) == set(V0["joints"]) and set(cut.V["limbs"]) == set(V0["limbs"])
+assert pc.rebuilt_error(cut) == 0
+own = np.sum([cut.own[n] for n in order], 0)
+assert (own[cut.fg] == 1).all() and (own[~cut.fg] == 0).all(), "one owner per figure pixel, none outside it"
+for i, n in enumerate(order):
+    assert (cut.alpha[n] & cut.own[n] == cut.own[n]).all()
+    later = np.any([cut.own[m] for m in order[i + 1:]], 0) if i + 1 < len(order) else np.zeros((N, N), bool)
+    assert not (cut.alpha[n] & ~cut.own[n] & ~later).any(), f"{n}: a hidden end shows"
+assert all(s >= pc.FLAG for n, s in cut.scores.items() if n in ("torso", "head", "armB.upper", "legA.upper", "legB.upper")), cut.scores
+
+# ---- the rig follows the figure: the swung arm's bone turned with it, the thicker limbs made the shapes wider
+ang = lambda V, k: np.degrees(np.arctan2(*(np.array(V["joints"][k]["mid"]) - np.array(V["joints"][k]["pivot"]))[::-1]))
+assert abs((ang(cut.V, "armB") - ang(V0, "armB")) - 18) < 8, (ang(cut.V, "armB"), ang(V0, "armB"))
+assert abs(ang(cut.V, "legA") - ang(V0, "legA")) < 8
+assert cut.fits["legB.upper"].s_wid > 1.05 and 0.75 < cut.fits["legB.upper"].s_len < 1.25, cut.fits["legB.upper"]
+ys, xs = np.nonzero(cut.fg); ys0, xs0 = np.nonzero(np.any([p[0][..., 3] > 127 for p in pt.render(spec, "front", S).values()], 0))
+assert abs((ys.max() - ys.min()) - (ys0.max() - ys0.min())) <= 6 and abs(ys.max() - ys0.max()) <= 4, "template height, on its ground line"
+head_own = cut.own["head"]; hy, hx = np.nonzero(head_own); tx = np.nonzero(cut.shapes["head"][0][..., 3] > 127)[1]
+assert hx.max() > tx.max() + 20, "the ear beyond the head shape belongs to the head"
+ov = pc.overlay(cut); assert ov.size == (N, N)
+
+# ---- a race's height scales the placed figure
+small = pc.cut_view(spec, "front", img, 0.8)
+ys2 = np.nonzero(small.fg)[0]
+assert abs((ys2.max() - ys2.min()) / (ys.max() - ys.min()) - 0.8) < 0.02 and abs(ys2.max() - ys.max()) <= 4
+
+# ---- the whole cut on the fake ComfyUI: a paint candidate with its own template
+from hdart.core.fake_comfy import FakeComfy, default_respond, info
+calls = []
+
+
+def respond(nodes, uploads):
+    calls.append(info(nodes, uploads)["prompt"]); return default_respond(nodes, uploads)
+
+
+fake = FakeComfy(respond).start()
+try:
+    pc.figures("human.male"); raise SystemExit("no error")
+except ValueError as e:
+    assert "approved front" in str(e)
+d = ws.candidates_dir() / "human" / "male"; d.mkdir(parents=True)
+with ws.edit_state() as s:
+    b = s["builds"].setdefault("human.male", {"race": "human", "sex": "male"})
+    for v in ("front", "back"):
+        figure(v)[0].save(d / f"{v}_s1_1.png"); b[v] = {"candidates": [ws.rel(d / f"{v}_s1_1.png")], "approved": ws.rel(d / f"{v}_s1_1.png")}
+cid = pc.cut("human.male", seed=3)
+cd = ppt.out_dir("human.male") / cid
+assert len(calls) == 3, calls   # the blank face (front) + one hidden-ends pass per view
+for f in ("figure_front.png", "figure_back.png", "cut_front.png", "cut_back.png", "sheet_back.png", "rest_front.png",
+          "walk_back.gif", "meta.json", "template.json", "blank_front.png"):
+    assert (cd / f).exists(), f
+assert not (cd / "progress.json").exists()
+tpl = json.loads((cd / "template.json").read_text(encoding="utf-8")); meta = json.loads((cd / "meta.json").read_text(encoding="utf-8"))
+assert tpl["from"]["fitted"] and tpl["from"]["build"] == "human.male" and meta["params"]["cut"] and set(meta["fit"]) == {"front", "back"}
+assert tpl["views"]["front"]["joints"] != spec["views"]["front"]["joints"], "the candidate's joints are the figure's"
+for v in ("front", "back"):
+    fig = np.asarray(Image.open(cd / f"figure_{v}.png")); fg = np.abs(fig.astype(int) - 255).sum(-1) > 45
+    got = np.zeros((N, N), bool)
+    for n in tpl["views"][v]["order"]:
+        im = np.asarray(Image.open(cd / "parts" / v / f"{n}.png")); assert im.shape == (N, N, 4)
+        assert (cd / "template" / v / f"{n}.png").exists() and (cd / "bands" / v / f"{n}.png").exists()
+        got |= im[..., 3] > 127
+    assert (fg & ~got).sum() < 0.002 * fg.sum(), (v, int((fg & ~got).sum()))   # the parts put together give the figure back
+st = ppt.state("human.male")
+assert [c["id"] for c in st["candidates"]] == [cid] and not st["candidates"][0]["stale"]
+assert ppt.template_for(cd)["views"]["back"]["joints"] == tpl["views"]["back"]["joints"]
+
+# the export keeps the fitted joints (it takes the live Template's only for paints made on the Template)
+from hdart.export import unity_export as ue
+assert ue.live_joints(ppt.template_for(cd)) == {} and set(ue.live_joints(spec)) == {"front", "back"}
+
+# the race's height is what the cut places the figure at (cut_view above shows the scaling)
+assert meta["params"]["height"] == 1.0 and meta["params"]["blank"] is True
+fake.stop()
+shutil.rmtree(tmp, ignore_errors=True)
+print("ok")

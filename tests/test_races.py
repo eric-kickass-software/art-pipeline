@@ -30,7 +30,7 @@ def err(f, *a):
     raise SystemExit("no error")
 
 # order is enforced
-assert "painted from the Template" in err(races.gen_race, "human", "male", "front", 1)   # only the unisex has a mannequin
+assert "front first" in err(races.gen_race, "human", "male", "back", 1)   # a figure's back needs its approved front
 assert "approve the human unisex front first" in err(races.gen_race, "elf", "unisex", "front", 1)
 assert "front first" in err(races.gen_race, "human", "unisex", "back", 1)
 
@@ -41,11 +41,32 @@ assert "unclothed" in calls[-1][1] and "Adventurer" not in calls[-1][1] and "sho
 assert Image.open(ws.ai_dir() / c[0]).size == (races.BIG, races.BIG)
 races.approve_race("human.unisex", "front", c[0])
 
-# back = edit of the approved front; male and female have no mannequin any more (painted from the Template)
+# back = edit of the approved front
 bk = races.gen_race("human", "unisex", "back", 1)
 assert calls[-1][0] == "edit" and calls[-1][1] == Path(c[0]).name and "from behind" in calls[-1][2]
 races.approve_race("human.unisex", "back", bk[0])
-assert "Only the unisex" in err(races.approve_race, "human.male", "front", bk[0])
+
+# male and female have a figure: its own text-to-image (not an edit of the unisex) at FIG px, in the gender's clothes of
+# the paint spec; its back is an edit of its approved front; the lineup lists every race's figures
+import json
+clothes = json.loads((fixture_specs.FIXTURES / "paint.json").read_text(encoding="utf-8"))["sexes"]["male"]["clothes"]
+m = races.gen_race("human", "male", "front", 2, seed=5)
+assert calls[-1][0] == "txt2img" and "A-pose" in calls[-1][1] and "rounded human ears" in calls[-1][1] and clothes in calls[-1][1]
+assert races.races_doc()["sexes"]["male"].rstrip(".,") in calls[-1][1] and "unclothed" not in calls[-1][1]
+assert Image.open(ws.ai_dir() / m[0]).size == (races.FIG, races.FIG)
+races.approve_race("human.male", "front", m[0])
+mb = races.gen_race("human", "male", "back", 1)
+assert calls[-1][0] == "edit" and calls[-1][1] == Path(m[0]).name and calls[-1][2] == races.FIGURE_BACK
+races.approve_race("human.male", "back", mb[0]); races.approve_race("human.male", "front", m[0])   # the same front again:
+assert ws.load_state()["builds"]["human.male"]["back"]["approved"] == mb[0]                          # its back stays
+lu = races.lineup(); row = {r["race"]: r for r in lu["races"]}["human"]
+assert lu["sexes"] == ["male", "female"] and set(row["cells"]) == {"male.front", "male.back", "female.front", "female.back"}
+assert row["cells"]["male.front"]["approved"] == m[0] and set(row["cells"]["male.front"]["candidates"]) == set(m)
+assert len(row["cells"]["male.front"]["boxes"][m[0]]) == 6 and row["height"] == 1.0
+assert row["cells"]["female.front"]["ready"] is True and "front first" in row["cells"]["female.back"]["ready"]
+with ws.edit_state() as s_:   # a build that so far only has a paint (older data) takes figures too
+    s_["builds"]["elf.female"] = {"paint": {"approved": "s1_1"}}
+assert len(races.gen_race("elf", "female", "front", 1)) == 1
 
 # elf unisex = edit of the human unisex
 e = races.gen_race("elf", "unisex", "front", 1)
@@ -54,7 +75,7 @@ assert calls[-1][0] == "edit" and calls[-1][1] == Path(c[0]).name and "pointed e
 # a new unisex front drops its back; the back made from the old front is stale
 races.approve_race("human.unisex", "front", c[1])
 st = races.race_state("human")
-assert set(st["builds"]) == {"unisex"} and ws.load_state()["builds"]["human.unisex"]["back"].get("approved") is None
+assert set(st["builds"]) == {"unisex", "male", "female"} and ws.load_state()["builds"]["human.unisex"]["back"].get("approved") is None
 assert st["builds"]["unisex"]["back"]["stale"][bk[0]] is True and st["builds"]["unisex"]["front"]["stale"][c[0]] is False
 
 # spec validation
