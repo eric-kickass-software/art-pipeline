@@ -59,8 +59,8 @@ assert hx.max() > tx.max() + 20, "the ear beyond the head shape belongs to the h
 ov = pc.overlay(cut); assert ov.size == (N, N)
 
 # ---- a race's height scales the placed figure
-small = pc.cut_view(spec, "front", img, 0.8)
-ys2 = np.nonzero(small.fg)[0]
+_, small = pc.place(img, pc.figure_box(pt.render(spec, "front", S), order), 0.8)
+ys2 = np.nonzero(small)[0]
 assert abs((ys2.max() - ys2.min()) / (ys.max() - ys.min()) - 0.8) < 0.02 and abs(ys2.max() - ys.max()) <= 4
 
 # ---- the whole cut on the fake ComfyUI: a paint candidate with its own template

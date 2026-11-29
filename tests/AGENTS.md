@@ -5,7 +5,7 @@ Script-style tests: each `test_*.py` is a plain script that asserts and prints `
 
 ## Run
 - All: `uv run python tests/run_all.py [name-filter]` (each file in its own process, ~10 min; the puppet paint, face,
-  items and mannequin-fit tests take most of it). One: `uv run python tests/test_ops.py`.
+  cut, items and mannequin-fit tests take most of it). One: `uv run python tests/test_ops.py`.
 - From a worktree, `test_harmonize` and `test_puppet` need the real data: `HD_DATA=P:\Tools\art-pipeline`
   (`test_puppet` skips without an approved `human.male` pair).
 
