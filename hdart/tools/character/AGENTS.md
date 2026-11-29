@@ -13,6 +13,7 @@ Pages `/workshop` and `/editor` (`studio/workshop.html`); ops `character.*` in `
 | `puppet_paint` | Paint, Parts, AI fix, skin bands; jobs `paint_fix`, `paint_preview`. |
 | `puppet_face` | hair and faces; the `paint` job (paint, then face harvest), `face_gen`. |
 | `mannequin_fit` | the template fitted onto the approved mannequin, bone by bone (the older `paint_from_mannequin` route). |
+| `cut_bench` | `hdart cut-bench [build ...] [--out] [--views] [--figure]`: the cut's CPU half (fit, landmarks, owners, parts put back together) on approved figures, as a sheet per build + `scores.json`; reads the data, writes only its output folder. Run it before and after any change to the fit or the labels (about 40 s per view). |
 | `puppet_cut` | an approved figure cut into a paint candidate where it stands: the rig fitted to the figure (its own `template.json`; the fit starts from the figure's proportions, `landmarks`: neck, crotch, ankles, so chibi and tall figures both work), hidden ends painted; job `cut`. |
 
 Import order (no cycles): `workshop` / `rig` / `races` → `puppet` → `puppet_template` → `puppet_paint` →

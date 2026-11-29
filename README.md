@@ -104,6 +104,7 @@ Design, pipeline steps and findings are in the tool's vault note; this is the cl
 | `hdart dungeon-capture [set]` | export + Prototype V batch screenshots | `work/protov/` |
 | `hdart op list [prefix]` / `op show <name>` / `op call <name> key=value ... [--out img.png]` | any op of the running Studio (values are JSON when they parse, else text) | |
 | `hdart mcp` | the MCP server for agents (stdio), over the running Studio | |
+| `hdart cut-bench [build ...] [--out dir] [--views front,back] [--figure img]` | check the puppet cut without the GPU: per build a sheet (figure, cut, landmarks, parts put back together) + `scores.json` | `work\review\<date>-cut-bench\` |
 | `hdart backup [--dry-run] [--dest dir]` | state, layers, approved dungeon candidates and specs to a dated folder | `P:\Archive\art-pipeline-backups\<date_time>\` |
 
 Every export rewrites `Art/index.json` (all packs on disk); item and puppet exports also write `Art/ramps.json` and
