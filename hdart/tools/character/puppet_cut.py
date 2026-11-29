@@ -505,10 +505,14 @@ def cut(build: str, seed: int = 1, blank: bool = True) -> str:
             px = c.rgb
             store.progress(d, 2 + 2 * i, 5, f"hidden ends ({view})", seed)
             if blank and view == "front":
-                px, face = ppt.blank_head(parts, out_spec, px, P["blank"], seed, f"{build}_{cid}_blank")
+                px, face, trim = ppt.blank_head(parts, out_spec, px, P["blank"], seed, f"{build}_{cid}_blank")
+                if trim.any():   # tusks (and lashes) past the outline leave the head: its shape, its own pixels
+                    c.own["head"] = c.own["head"] & ~trim
+                    parts["head"][0][trim, 3] = 0; inits["head"][trim, 3] = 0
                 Image.fromarray(px).save(d / "blank_front.png")
-                face_px = np.zeros(c.rgb.shape[:2] + (4,), np.uint8); face_px[face, :3] = c.rgb[face]; face_px[face, 3] = 255
-                Image.fromarray(face_px).save(d / "face_front.png")   # the removed face, for a swappable face layer
+                face |= trim; face_px = np.zeros(c.rgb.shape[:2] + (4,), np.uint8)
+                face_px[face, :3] = c.rgb[face]; face_px[face, 3] = 255
+                Image.fromarray(face_px).save(d / "face_front.png")   # the removed face (tusks too), for a face layer
             csheet, raw = ppt.complete_pass(order, ppt.layout(parts, order, V), inits, px, c.own, P[view]["complete"], seed,
                                             f"{build}_{cid}_{view}_cmp", [d / f"figure_{view}.png"], denoise=D_HIDDEN)
             csheet.save(d / f"sheet_{view}.png")

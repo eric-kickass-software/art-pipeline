@@ -193,15 +193,38 @@ row = int(e0[1] + 0.25 * s_); xl = hxs[hys == row].min()             # a mark fr
 edge_mark = (np.abs(yy - row) <= 2) & (xx >= xl) & (xx <= xl + 0.3 * s_) & ha
 xr = hxs[hys == int(e1[1])].max()                                     # an ear line inside the head, well past the face
 ear = (np.abs(xx - (xr - 14)) <= 1) & (np.abs(yy - e1[1]) <= 0.3 * s_) & ha
+# on the facing (left) side: a far ear sticking out at the eyes (skin, outlined) and a tusk sticking out past the jaw at
+# the mouth (tooth-coloured, outlined); both are thin protrusions of the head's shape
+ear_y = int(e0[1]); ear_x = hxs[hys == ear_y].min()
+far_ear = (yy - ear_y > -0.09 * s_ + 0.45 * (ear_x - xx)) & (yy - ear_y < 0.09 * s_ - 0.15 * (ear_x - xx)) & \
+    (xx < ear_x + 3) & (xx > ear_x - 0.35 * s_)
+tusk_y = int(mo[1]); tusk_x = hxs[hys == tusk_y].min()
+tusk = (np.abs(yy - tusk_y + 0.5 * (tusk_x - xx)) <= 0.05 * s_) & (xx < tusk_x + 3) & (xx > tusk_x - 0.22 * s_)
+art_a = ha | far_ear | tusk; hd[..., 3] = np.where(art_a, 255, 0)
+art[art_a & ~imageops.erode_cross(art_a, 4)] = (35, 28, 26)              # the outline runs around both
+art[far_ear & imageops.erode_cross(art_a, 4)] = (205, 158, 128)
+art[tusk & imageops.erode_cross(art_a, 2) & ~ha] = (238, 230, 200)
+art[tusk & ~imageops.erode_cross(art_a, 2) & ~ha] = (35, 28, 26)         # a thin line on the tusk
 art[eyes | mouth | edge_mark | ear] = (30, 25, 25); art[white] = (245, 245, 245); art[tooth] = (240, 232, 205)
 art = art.astype(np.uint8)
-new, gone = ppt.blank_head({"head": (hd,)}, tspec, art, "blank", 1, "test_blank")
+new, gone, trim = ppt.blank_head({"head": (hd,)}, tspec, art, "blank", 1, "test_blank")
 for name, m in (("eyes", eyes), ("eye white", white), ("mouth", mouth), ("tooth", tooth), ("edge mark", edge_mark & imageops.erode_cross(ha, 6))):
     assert gone[m].mean() > 0.98, (name, gone[m].mean())
 assert not gone[ear].any(), "the ear line stays"
-outer = ha & ~imageops.erode_cross(ha, 3)
-assert not gone[outer].any() and (new[outer] == art[outer]).all(), "the outline stays"
+tip = tusk & ~imageops.grow(ha, 3)
+assert trim[tip].mean() > 0.95 and not (trim & ~imageops.grow(tusk, 6)).any(), "the tusk past the jaw comes off (the jaw closes behind it)"
+assert not trim[far_ear].any(), "the far ear stays"
+right = xx > e1[0] + 0.4 * s_                                          # the back of the head: its outline stays as drawn
+outer = art_a & ~imageops.erode_cross(art_a, 3)
+assert not gone[outer & right].any() and (new[outer & right] == art[outer & right]).all(), "the outline stays"
 assert (new[~gone] == art[~gone]).all()
+# the face side keeps one continuous outline after the removal, across the trimmed tusk too: from the brow to the chin,
+# every pixel within 2 px of the (trimmed) silhouette is line-dark and every one 7 to 12 px in is not (no mark stub or
+# tooth on the line); the far ear keeps its own line
+kept = art_a & ~trim; dark = new.astype(int).sum(-1) < 250; ed = ppt._edge_dist(~kept, 14)
+side = kept & (xx < e0[0] - 0.2 * s_) & (yy > e0[1] - 0.3 * s_) & (yy < mo[1] + 0.3 * s_) & ~imageops.grow(far_ear, 8)
+assert dark[side & (ed <= 2)].all(), "the outline is broken"
+assert not dark[side & (ed >= 7) & (ed <= 12)].any(), "a stub inside the outline"
 sk = np.array([215, 165, 135.0]) * shade[..., None]                  # the filled face is skin, shaded as around it
 assert np.abs(new[eyes | mouth | tooth].astype(float) - sk[eyes | mouth | tooth]).sum(-1).mean() < 40
 fake.stop(); shutil.rmtree(tmp)

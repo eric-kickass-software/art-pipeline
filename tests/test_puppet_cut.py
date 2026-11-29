@@ -100,7 +100,7 @@ cid = pc.cut("human.male", seed=3)
 cd = ppt.out_dir("human.male") / cid
 assert len(calls) == 3, calls   # the blank face (front) + one hidden-ends pass per view
 for f in ("figure_front.png", "figure_back.png", "cut_front.png", "cut_back.png", "sheet_back.png", "rest_front.png",
-          "walk_back.gif", "meta.json", "template.json", "blank_front.png"):
+          "walk_back.gif", "meta.json", "template.json", "blank_front.png", "face_front.png"):
     assert (cd / f).exists(), f
 assert not (cd / "progress.json").exists()
 tpl = json.loads((cd / "template.json").read_text(encoding="utf-8")); meta = json.loads((cd / "meta.json").read_text(encoding="utf-8"))
