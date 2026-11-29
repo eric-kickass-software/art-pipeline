@@ -173,7 +173,7 @@ def main(argv=None):
     cb.add_argument("--figure", help="bench one image as a front view instead of builds")
     cb.set_defaults(fn=cmd_cut_bench)
 
-    op = sub.add_parser("op",help="call the running Studio's ops: list [prefix], show <name>, call <name> key=value ...",
+    op = sub.add_parser("op", help="call the running Studio's ops: list [prefix], show <name>, call <name> key=value ...",
                         description="Ops of the running Studio (HD_STUDIO_URL or config [studio] url). Values are JSON "
                                     "when they parse (1, true, null, [..], {..}), else text. Flags in `list`: "
                                     "r = read-only, q = queues a job, i = returns an image.")
