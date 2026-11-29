@@ -68,6 +68,53 @@ with ws.edit_state() as s_:   # a build that so far only has a paint (older data
     s_["builds"]["elf.female"] = {"paint": {"approved": "s1_1"}}
 assert len(races.gen_race("elf", "female", "front", 1)) == 1
 
+# looks: a figure front in another art style (races.json `looks`): the look's text instead of the style groups and the
+# body text's style words; a pixel look uses the LoRA at its own size; a reference look is an edit of an approved Limner
+# portrait of that race and gender; the lineup says which look each front has; gen_lineup queues the missing ones
+doc = races.races_doc(); assert {"semireal", "pixel", "portrait"} <= set(doc["looks"])
+before = len(calls); kw = []
+real_t2i = FakeComfy.build_txt2img
+FakeComfy.build_txt2img = staticmethod(lambda prompt, w, h, **k: (kw.append((w, h, k)), real_t2i(prompt, w, h, **k))[1])
+lk = races.gen_race("human", "male", "front", 1, seed=9, look="semireal")
+p_ = calls[-1][1]
+assert calls[-1][0] == "txt2img" and p_.startswith(doc["looks"]["semireal"]["text"]) and "A-pose" in p_ and clothes in p_
+assert doc["look_bodies"]["male"] in p_ and doc["sexes"]["male"].rstrip(".,") not in p_ and "white background" in p_
+assert "_semireal_" in lk[0] and kw[-1][0] == races.FIG and kw[-1][2]["lora_strength"] == 0.0
+px = races.gen_race("human", "male", "front", 1, seed=9, look="pixel")
+assert kw[-1][0] == 512 and kw[-1][2]["lora_strength"] == 1.0 and Image.open(ws.ai_dir() / px[0]).size == (races.FIG, races.FIG)
+assert "Unknown look" in err(races.gen_race, "human", "male", "front", 1, 1, "nope")
+assert "figure front" in err(races.gen_race, "human", "unisex", "front", 1, 1, "semireal")
+assert "approve a human male portrait" in err(races.gen_race, "human", "male", "front", 1, 1, "portrait")
+from hdart.tools.limner import limner
+for eid in ("portrait.tank.bastion.m", "portrait.elf.tank.bastion.m", "portrait.tank.bastion.f"):
+    d_ = limner.entry_dir("portraits", eid) / "s1_1"; d_.mkdir(parents=True)
+    Image.new("RGB", (832, 1024), "white").save(d_ / "master.png"); limner.approve("portraits", eid, "s1_1")
+assert races.look_reference("human", "male").parts[-3] == "portrait.tank.bastion.m"
+assert races.look_reference("elf", "male").parts[-3] == "portrait.elf.tank.bastion.m" and races.look_reference("halforc", "male") is None
+FakeComfy.image = staticmethod(lambda nodes: Image.new("RGB", (912, 1136) if "edit" in nodes else (1024, 1024), "white"))
+pr = races.gen_race("human", "male", "front", 1, seed=3, look="portrait")
+assert calls[-2] == ("upload", "master.png") and calls[-1][0] == "edit" and calls[-1][2].startswith(doc["looks"]["portrait"]["ref_prompt"])
+assert Image.open(ws.ai_dir() / pr[0]).size == (races.FIG, races.FIG)   # the portrait's shape, fitted on a white square
+meta_ = ws.load_state()["builds"]["human.male"]["front"]["meta"]
+assert meta_[pr[0]] == {"from": None, "seed": 3, "ref": "portrait.tank.bastion.m/s1_1", "look": "portrait"} and "look" not in meta_[m[0]]
+lu = races.lineup(); cell_ = {r["race"]: r for r in lu["races"]}["human"]["cells"]["male.front"]
+assert [l["id"] for l in lu["looks"]] == list(doc["looks"]) and cell_["looks"][lk[0]] == "semireal" and cell_["looks"][m[0]] == ""
+assert races.race_state("human")["builds"]["male"]["front"]["stale"][pr[0]] is False
+import hdart.core.jobs as jobs_
+queued = []
+real_enqueue = jobs_.enqueue
+jobs_.enqueue = lambda kind, a, label="": (queued.append((kind, a, label)), {"id": len(queued)})[1]
+ids = races.gen_lineup(["semireal", ""], n=2, seed=4)
+got = {(a["race"], a["sex"], a["look"]) for _, a, _ in queued}
+assert len(ids) == len(queued) == 2 * 3 * 2 - 2 - 1 and ("human", "male", "semireal") not in got and ("human", "male", "") not in got
+assert ("elf", "female", "") not in got and ("halforc", "female", "semireal") in got and all(a["facing"] == "front" and a["n"] == 2 for _, a, _ in queued)
+assert "Unknown look" in err(races.gen_lineup, ["nope"])
+queued.clear(); assert len(races.gen_lineup(["semireal"], missing=False)) == 6
+jobs_.enqueue = real_enqueue; FakeComfy.build_txt2img = staticmethod(real_t2i)
+FakeComfy.image = staticmethod(lambda nodes: Image.new("RGB", (1024, 1024), "white"))
+bad = races.races_doc(); bad["looks"]["Bad Id"] = {"text": "x"}
+assert "Look ids" in err(races.save_races, bad)
+
 # elf unisex = edit of the human unisex
 e = races.gen_race("elf", "unisex", "front", 1)
 assert calls[-1][0] == "edit" and calls[-1][1] == Path(c[0]).name and "pointed elf ears" in calls[-1][2]

@@ -32,5 +32,59 @@
       "description": "sharp jaw, rigid, bold, athletic, blocky, sharp angles, green skin, big nose, tusks",
       "paint_from_mannequin": true
     }
+  },
+  "look_bodies": {
+    "male": "an adult man: broad shoulders, a flat chest, narrow hips, athletic build, clean open hands",
+    "female": "an adult woman: narrower shoulders, a bust, a defined waist, wider hips, athletic build, clean open hands"
+  },
+  "looks": {
+    "semireal": {
+      "name": "Semi-real painted (the Limner portraits' wording)",
+      "text": "semi-realistic anime-style digital painting, dark fantasy character design, full-body character concept art, detailed expressive face and eyes, painterly brushwork, sharp clean linework, soft rim light, realistic adult proportions about 7 heads tall"
+    },
+    "portrait": {
+      "name": "From a Limner portrait (reference image)",
+      "text": "semi-realistic anime-style digital painting, full-body character concept art, realistic adult proportions about 7 heads tall",
+      "reference": "limner_portrait",
+      "ref_prompt": "Draw this exact character's whole body from head to toe, in exactly the art style, linework, shading and colours of the reference image, with the same face, on a plain white background, no hair, no armour, no weapons, no props:"
+    },
+    "anime": {
+      "name": "Dark anime cel (Limner's Dark anime)",
+      "text": "dark fantasy anime character design, full-body character sheet, painterly cel shading, sharp clean linework, key visual quality, muted colours, adult proportions about 6.5 heads tall, long legs"
+    },
+    "grim": {
+      "name": "Gritty painted realism",
+      "text": "realistic dark fantasy character concept art, oil painting, gritty and weathered, muted palette, dramatic side light, anatomically realistic proportions about 7.5 heads tall"
+    },
+    "comic": {
+      "name": "Inked comic",
+      "text": "dark fantasy graphic novel character art, bold black ink outlines, heavy black spot shadows, flat muted colours, angular simplified shapes, about 6 heads tall"
+    },
+    "storybook": {
+      "name": "Storybook ink and watercolour",
+      "text": "storybook fantasy character illustration, loose ink linework with watercolour washes, muted earthy colours, gently exaggerated proportions about 5.5 heads tall"
+    },
+    "heroic": {
+      "name": "Hand-painted heroic, chunky (Limner's painted icons)",
+      "text": "hand-painted stylized fantasy RPG character art, exaggerated heroic cartoon proportions about 4.5 heads tall, big head, huge hands and big feet, thick limbs, short legs, chunky simplified shapes, bold readable silhouette, rich colours, soft rim light, thick dark painted outlines"
+    },
+    "cartoon": {
+      "name": "Flat cartoon",
+      "text": "western animated series character design, flat colours, thick uniform dark outlines, simple geometric shapes, minimal shading, stylized cartoon proportions about 4 heads tall, big head, short legs"
+    },
+    "semichibi": {
+      "name": "Semi-chibi, 3.5 heads",
+      "text": "dark fantasy tactical RPG character art, semi-chibi proportions, about 3.5 heads tall, large head, compact torso, short sturdy legs, small hands and feet, anime, clean dark outlines, soft cel shading, hand painted, stylized"
+    },
+    "chibi": {
+      "name": "Chibi (the Limner tokens' wording)",
+      "text": "dark fantasy chibi game character, anime, stylized, chibi, super deformed, about 2.5 heads tall, oversized head, small body, short stubby limbs, clean dark outlines, two-tone cel shading, hard edges, hand painted"
+    },
+    "pixel": {
+      "name": "Tall pixel art (Limner's pixel icons)",
+      "text": "pixel art sprite, game asset, dark fantasy dungeon crawler, 32-bit pixel art, about 4 heads tall, clean dark outlines, limited palette",
+      "lora": 1.0,
+      "size": 512
+    }
   }
 }

@@ -7,7 +7,7 @@ Pages `/workshop` and `/editor` (`studio/workshop.html`); ops `character.*` in `
 |---|---|
 | `workshop` | shared core: `ai_dir()` (`<data>/sprites/ai`), `workshop.json` (`load_state()`, `edit_state()`), style prompts, page images. |
 | `rig` | rig space: `PX`, `S`, `N`, joints, pivots, waist, compose, head/figure boxes, face ellipse (also used by items and the puppet export). |
-| `races` | Races tab: `races.json`, the unisex mannequin, the male / female figures and their backs, the lineup, ramp preview; job `race`. |
+| `races` | Races tab: `races.json`, the unisex mannequin, the male / female figures and their backs, the figure **looks** (`looks`: other art styles for a front, one from a Limner portrait as the reference image; `gen_lineup` queues the cast per look), the lineup, ramp preview; job `race`. |
 | `puppet` | the old detection puppet (kept for reference, `tests/test_puppet.py`) and the marionette walk; job `puppet`. |
 | `puppet_template` | the rig template (`specs/puppet_template.json`); jobs `tpl`, `tpl_measure`. |
 | `puppet_paint` | Paint, Parts, AI fix, skin bands; jobs `paint_fix`, `paint_preview`. |

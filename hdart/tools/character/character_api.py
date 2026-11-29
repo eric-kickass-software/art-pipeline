@@ -136,16 +136,32 @@ def save_races(spec: dict) -> dict:
 
 
 @ops.op("character.generate_mannequin", queues="race")
-def generate_mannequin(race: str, facing: str, sex: str = "unisex", n: int = 4, seed: int = 1) -> dict:
+def generate_mannequin(race: str, facing: str, sex: str = "unisex", n: int = 4, seed: int = 1, look: str = "") -> dict:
     """Queue n mannequin (unisex) or figure (male, female) candidates of a race for one facing (approve a front
     before making the back). Returns {"job": id}.
 
     Args:
         sex: the build's sex: unisex = the Template's reference mannequin; male / female = the build's figure, which
             character.cut turns into its puppet
+        look: for a male / female front only: a look id of races.json `looks` (character.lineup lists them): the art
+            style the figure is made in. "" = the Race tab's wording
     """
-    a = {"race": race, "sex": sex, "facing": facing, "n": n, "seed": seed}
-    return {"job": jobs.enqueue("race", a, f"{race} · {sex} · {facing}")["id"]}
+    if look:
+        _races().look_spec(_races().races_doc(), look, sex, facing)
+    a = {"race": race, "sex": sex, "facing": facing, "n": n, "seed": seed, "look": look}
+    return {"job": jobs.enqueue("race", a, f"{race} · {sex} · {facing}" + (f" · {look}" if look else ""))["id"]}
+
+
+@ops.op("character.generate_lineup", queues="race")
+def generate_lineup(looks: list = None, n: int = 2, seed: int = 1, missing: bool = True) -> dict:
+    """Queue figure fronts for the whole cast in several looks: one job per race x male / female x look, n candidates
+    each. Returns {"jobs": [ids]}.
+
+    Args:
+        looks: look ids of races.json `looks` ("" = the Race tab's wording); omit for every look
+        missing: skip a race and gender that already has a candidate in that look
+    """
+    return {"jobs": _races().gen_lineup(looks, n, seed, missing)}
 
 
 @ops.op("character.approve_mannequin")

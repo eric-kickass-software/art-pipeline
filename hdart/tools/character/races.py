@@ -4,11 +4,14 @@ skin ramp preview.
 A race has one A-pose unisex mannequin (the Template's reference art): the front is painted from the style + race text
 (or edited from another race's front, `from`), the back is an edit of the approved front. Male and female each have a
 figure (front: text to image in the same style, with the build's own body; back: an edit of the approved front): the
-approved figures are the lineup, and hdart.tools.character.puppet_cut cuts them into puppets. Candidates are PNGs under
+approved figures are the lineup, and hdart.tools.character.puppet_cut cuts them into puppets. A figure front can also be
+made in a **look** (races.json `looks`: another art style, optionally from a Limner portrait as the reference image), so
+the lineup shows the same cast in several styles. Candidates are PNGs under
 sprites/ai/candidates/<race>/<sex>/, listed with their approval in workshop.json (hdart.tools.character.workshop). Job
 kind "race".
 
     races_doc / save_races, race_needs / race_prompt, gen_race, approve_race, race_state, lineup, archive_base, ramp_preview
+    looks / look_reference / gen_lineup   the figure styles, a look's Limner portrait, one job per race x gender x look
     back_from_front(front_img, seed)   the older double-sided card: the back repainted from the mirrored front
 """
 import base64
@@ -64,6 +67,11 @@ def save_races(doc: dict) -> dict:
             raise ValueError(f"Race ids are lowercase letters, digits and _: {rid!r}")
         if r.get("from") and r["from"] not in doc["races"]:
             raise ValueError(f"{rid}: `from` race {r['from']!r} doesn't exist")
+    for lid, L in doc.get("looks", {}).items():
+        if not lid.replace("_", "").isalnum() or not lid.islower():
+            raise ValueError(f"Look ids are lowercase letters, digits and _: {lid!r}")
+        if not (L.get("text") or "").strip():
+            raise ValueError(f"The look {lid!r} needs its style text.")
     races_path().write_text(json.dumps(doc, indent=2) + "\n", encoding="utf-8", newline="\n")
     return doc
 
@@ -106,10 +114,69 @@ def figure_clothes(sex: str) -> str:
     return (doc.get("sexes", {}).get(sex, {}).get("clothes") or "plain grey underwear, bald head, barefoot").strip()
 
 
-def race_prompt(race, sex, facing, doc=None, st=None):
+# ----------------------------------------------------------------------------- looks (figure styles)
+# A look = one art style a male / female figure front can be made in (races.json `looks`: {name, text, lora?, size?,
+# reference?, ref_prompt?}). Its prompt = the look's text + the shared pose + the race's words + the gender's plain body
+# (`look_bodies`: no style words, unlike sexes.<sex>, which carries the Race tab's own style) + the clothes + the framing
+# group. `reference: "limner_portrait"` makes the figure an edit of an approved Limner portrait of that race and gender
+# (the character, in the portraits' style). No look = the Race tab's wording, as before.
+LOOK_BODIES = {"male": "an adult man: broad shoulders, a flat chest, narrow hips, athletic build, clean open hands",
+               "female": "an adult woman: narrower shoulders, a bust, a defined waist, wider hips, athletic build, clean open hands"}
+LOOK_REF = ("A new character drawn by the same artist in exactly the art style, linework, shading and colour mood of the "
+            "reference image, on a plain white background, no hair, no armour, no weapons, no props:")
+
+
+def looks(doc=None) -> dict:
+    """The figure looks of races.json: {id: {name, text, ...}} (empty when the spec has none)."""
+    return (doc or races_doc()).get("looks", {})
+
+
+def look_reference(race, sex, seed=0):
+    """The Limner portrait a reference look starts from: an approved portrait of that race and gender (entries
+    "portrait.[<race>.]<archetype>.<class>.<m|f>", no race = human), picked by the seed. None when there is none."""
+    from hdart.tools.limner import limner
+    g = {"male": "m", "female": "f"}.get(sex)
+    hits = []
+    for eid, cid in sorted(limner.state_store().load().get("approved", {}).get("portraits", {}).items()):
+        p = eid.split(".")
+        if p[-1] != g or (p[1] if len(p) == 5 else "human") != race:
+            continue
+        f = limner.entry_dir("portraits", eid) / cid / "master.png"
+        if f.exists():
+            hits.append(f)
+    return hits[seed % len(hits)] if hits else None
+
+
+def look_spec(doc, look, sex, facing):
+    if not look:
+        return None
+    if look not in looks(doc):
+        raise ValueError(f"Unknown look {look!r}: {', '.join(looks(doc)) or 'races.json has no looks'}.")
+    if sex not in FIGURE_SEXES or facing != "front":
+        raise ValueError("A look is for a male or female figure front (a back follows its approved front).")
+    return looks(doc)[look]
+
+
+def _square(im, size, nearest=False):
+    """im on a white size x size canvas: a square image resized, any other shape fitted inside and centred."""
+    if im.size[0] == im.size[1]:
+        return im.resize((size, size), Image.NEAREST if nearest else Image.LANCZOS)
+    im = im.copy(); im.thumbnail((size, size), Image.LANCZOS)
+    sq = Image.new("RGB", (size, size), "white")
+    sq.paste(im, ((size - im.width) // 2, (size - im.height) // 2))
+    return sq
+
+
+def race_prompt(race, sex, facing, doc=None, st=None, look=""):
     doc = doc or races_doc(); st = st or ws.style()
     r = doc["races"][race]
     body = doc.get("base_body", "")
+    L = look_spec(doc, look, sex, facing)
+    if L:
+        parts = [L["text"], doc["pose"], r["traits"], r.get("description", ""),
+                 doc.get("look_bodies", {}).get(sex) or LOOK_BODIES[sex], "wearing only " + figure_clothes(sex),
+                 "neutral expression", ws.style_text(st, ("framing",)) if "framing" in st["groups"] else ""]
+        return ", ".join(p.strip().rstrip(".,") for p in parts if p and p.strip())
     if facing == "back" and sex in FIGURE_SEXES:
         return FIGURE_BACK
     if facing == "back":
@@ -130,11 +197,13 @@ def race_prompt(race, sex, facing, doc=None, st=None):
     return ", ".join(p.strip().rstrip(".,") for p in parts if p and p.strip())
 
 
-def gen_race(race, sex, facing, n=4, seed=1):
-    """Queue job: candidates for one race mannequin step. Each candidate records the image it was made from."""
+def gen_race(race, sex, facing, n=4, seed=1, look=""):
+    """Queue job: candidates for one race mannequin step. Each candidate records the image it was made from (and a
+    figure front its `look` and, for a reference look, the Limner portrait it started from)."""
     doc = races_doc(); s = ws.load_state()
     mode, src = race_needs(race, sex, facing, s, doc)
-    prompt = race_prompt(race, sex, facing, doc)
+    L = look_spec(doc, look, sex, facing)
+    prompt = race_prompt(race, sex, facing, doc, look=look)
     build = race_build(race, sex)
     b = s["builds"].setdefault(build, {"race": race, "sex": sex})
     b.setdefault("front", {}); b.setdefault("back", {})   # a build that only had a paint so far has neither
@@ -144,17 +213,28 @@ def gen_race(race, sex, facing, n=4, seed=1):
     name = comfy.upload(ws.ai_dir() / src) if mode == "edit" else None
     fig = sex in FIGURE_SEXES; big = FIG if fig else BIG   # figures: full size, no pixel LoRA (they are the final art)
     for k in range(n):
-        sd = seed + k
+        sd = seed + k; m = {"from": src, "seed": sd}
         if mode == "edit":
             nodes = comfy.build_edit(name, prompt, seed=sd, lora_strength=0.0 if fig else 0.6,
                                      prefix=f"hdart/race_{race}_{sex}_{facing}")
+        elif L and L.get("reference"):
+            ref = look_reference(race, sex, sd)
+            if ref is None:
+                raise ValueError(f"The look {look!r} starts from a Limner portrait: approve a {race} {sex} portrait in Limner first.")
+            nodes = comfy.build_edit(comfy.upload(ref), (L.get("ref_prompt") or LOOK_REF) + " " + prompt, seed=sd,
+                                     lora_strength=0.0, prefix=f"hdart/race_{race}_{sex}_{look}")
+            m["ref"] = "/".join(ref.parts[-3:-1])   # "<portrait entry>/<candidate>"
         else:
-            nodes = comfy.build_txt2img(prompt, big, big, seed=sd, lora_strength=0.0 if fig else 1.0, prefix=f"hdart/race_{race}")
-        dst = out / f"{facing}_s{sd}_{int(time.time())}.png"
-        comfy.image(nodes).convert("RGB").resize((big, big), Image.LANCZOS).save(dst)
+            size = int(L.get("size", big)) if L else big
+            lora = float(L.get("lora", 0.0)) if L else (0.0 if fig else 1.0)
+            nodes = comfy.build_txt2img(prompt, size, size, seed=sd, lora_strength=lora, prefix=f"hdart/race_{race}")
+        dst = out / (f"{facing}_{look}_s{sd}_{int(time.time())}.png" if look else f"{facing}_s{sd}_{int(time.time())}.png")
+        _square(comfy.image(nodes).convert("RGB"), big, nearest=bool(L and L.get("lora"))).save(dst)
         r_ = ws.rel(dst)
         cands.append(r_)
-        b[facing].setdefault("meta", {})[r_] = {"from": src, "seed": sd}
+        if look:
+            m["look"] = look
+        b[facing].setdefault("meta", {})[r_] = m
     with ws.edit_state() as s:   # merge: approvals may have happened while ComfyUI ran
         b2 = s["builds"].setdefault(build, {"race": race, "sex": sex})
         b2.setdefault("front", {}); b2.setdefault("back", {})
@@ -214,7 +294,8 @@ def figure_box(path) -> list:
 def lineup() -> dict:
     """The lineup: every race x male / female x front / back figure, for judging the style and the body shapes across
     the whole cast before anything is cut. Per cell: its candidates (newest first), the approved one, each one's figure
-    box in the image, and whether it can be generated yet; per race its `height` (1 = the Template figure's height)."""
+    box in the image and (fronts) its look ("" = the Race tab's wording), and whether it can be generated yet; per race
+    its `height` (1 = the Template figure's height). `looks`: the looks a front can be made in, [{id, name}]."""
     doc = races_doc(); s = ws.load_state(); rows = []
     for rid, r in doc["races"].items():
         cells = {}
@@ -227,10 +308,35 @@ def lineup() -> dict:
                 except ValueError as e:
                     ready = str(e)
                 cands = [c for c in d.get("candidates", []) if (ws.ai_dir() / c).exists()]
+                meta = d.get("meta", {})
                 cells[f"{sex}.{f}"] = {"candidates": cands, "approved": d.get("approved"), "ready": ready,
-                                       "boxes": {c: figure_box(ws.ai_dir() / c) for c in cands}}
+                                       "boxes": {c: figure_box(ws.ai_dir() / c) for c in cands},
+                                       "looks": {c: meta.get(c, {}).get("look", "") for c in cands}}
         rows.append({"race": rid, "name": r.get("name", rid), "height": float(r.get("height", 1.0)), "cells": cells})
-    return {"races": rows, "sexes": list(FIGURE_SEXES), "facings": ["front", "back"]}
+    return {"races": rows, "sexes": list(FIGURE_SEXES), "facings": ["front", "back"],
+            "looks": [{"id": k, "name": v.get("name", k)} for k, v in looks(doc).items()]}
+
+
+def gen_lineup(which=None, n=2, seed=1, missing=True) -> list:
+    """Queue figure fronts for the whole cast: one "race" job per race x male / female x look. `which`: look ids
+    ("" = the Race tab's wording; None = every look of races.json). `missing`: skip a cell that already has a
+    candidate in that look. Returns the job ids."""
+    doc = races_doc(); s = ws.load_state()
+    which = list(looks(doc)) if which is None else list(which)
+    for look in which:
+        look_spec(doc, look, "male", "front")
+    ids = []
+    for look in which:
+        for rid in doc["races"]:
+            for sex in FIGURE_SEXES:
+                d = s["builds"].get(race_build(rid, sex), {}).get("front") or {}
+                have = any(d.get("meta", {}).get(c, {}).get("look", "") == look and (ws.ai_dir() / c).exists()
+                           for c in d.get("candidates", []))
+                if missing and have:
+                    continue
+                a = {"race": rid, "sex": sex, "facing": "front", "n": n, "seed": seed, "look": look}
+                ids.append(jobs.enqueue("race", a, f"{rid} · {sex} · front" + (f" · {look}" if look else ""))["id"])
+    return ids
 
 
 def ramp_preview(build):
@@ -360,4 +466,4 @@ def back_from_front(front_img, seed, lora=0.8, what="", denoise=BACK_DENOISE):
 
 @jobs.kind("race")
 def _job_race(a):
-    return gen_race(a["race"], a["sex"], a["facing"], int(a.get("n", 4)), int(a.get("seed", 1)))
+    return gen_race(a["race"], a["sex"], a["facing"], int(a.get("n", 4)), int(a.get("seed", 1)), a.get("look") or "")

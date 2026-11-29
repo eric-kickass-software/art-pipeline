@@ -32,5 +32,27 @@
       "description": "sharp jaw, rigid, bold, athletic, blocky, sharp angles, green skin, big nose, tusks",
       "paint_from_mannequin": true
     }
+  },
+  "look_bodies": {
+    "male": "an adult man: broad shoulders, a flat chest, narrow hips, athletic build, clean open hands",
+    "female": "an adult woman: narrower shoulders, a bust, a defined waist, wider hips, athletic build, clean open hands"
+  },
+  "looks": {
+    "semireal": {
+      "name": "Semi-real painted (the Limner portraits' wording)",
+      "text": "semi-realistic anime-style digital painting, dark fantasy character design, full-body character concept art, detailed expressive face and eyes, painterly brushwork, sharp clean linework, soft rim light, realistic adult proportions about 7 heads tall"
+    },
+    "pixel": {
+      "name": "Tall pixel art (Limner's pixel icons)",
+      "text": "pixel art sprite, game asset, dark fantasy dungeon crawler, 32-bit pixel art, about 4 heads tall, clean dark outlines, limited palette",
+      "lora": 1.0,
+      "size": 512
+    },
+    "portrait": {
+      "name": "From a Limner portrait (reference image)",
+      "text": "semi-realistic anime-style digital painting, full-body character concept art, realistic adult proportions about 7 heads tall",
+      "reference": "limner_portrait",
+      "ref_prompt": "Draw this exact character's whole body from head to toe, in exactly the art style, linework, shading and colours of the reference image, with the same face, on a plain white background, no hair, no armour, no weapons, no props:"
+    }
   }
 }

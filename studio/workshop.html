@@ -82,10 +82,14 @@
     <p class="hint">The <b>lineup</b>: every race's male and female <b>figure</b>, front and back, at the race's height on one ground line.
       Dial in the style here across the whole cast before anything is cut: the wording is the Race tab's (traits, description, body and
       clothes per gender, shared style groups and pose), each figure is its own text-to-image, each back an edit of its approved front.
-      Flip through a cell's candidates with ◀ ▶ and approve the keepers; approving a front queues its backs.</p>
+      Flip through a cell's candidates with ◀ ▶ and approve the keepers; approving a front queues its backs.
+      A <b>look</b> is another art style for the fronts (<code>specs/races.json</code>, <code>looks</code>: its own style text instead of
+      the style groups and the body texts' style words; some borrow Limner's wording, one starts from a Limner portrait). Pick a look
+      to see the whole cast in it; new fronts are made in the picked look.</p>
     <div class="card"><div class="row"><label>Candidates</label><input id="luN" type="number" value="2" min="1" max="8" style="max-width:70px">
       <label>Seed</label><input id="luSeed" type="number" value="1" style="max-width:90px">
-      <button class="primary" id="luFronts">Queue missing fronts</button><button id="luBacks">Queue missing backs</button>
+      <label title="Show only the figures of one look (art style); new fronts are made in it. Race tab wording = no look.">Look</label><select id="luLook" style="max-width:340px"></select>
+      <button class="primary" id="luFronts" title="Fronts for every race and gender that has none in the picked look (All looks: in every look)">Queue missing fronts</button><button id="luBacks">Queue missing backs</button>
       <span class="hint" id="luStatus"></span></div></div>
     <div id="luGrid"></div>
   </section>
