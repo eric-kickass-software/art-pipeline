@@ -63,6 +63,18 @@ def cmd_backup(a):
     print(f"{'would copy' if a.dry_run else 'copied'} {r['files']} files, {r['bytes'] / 1e6:.0f} MB -> {r['dest']}")
 
 
+def cmd_cut_bench(a):
+    from hdart.tools.character import cut_bench
+    r = cut_bench.bench(a.builds or None, a.out, tuple(v for v in a.views.split(",") if v), a.figure)
+    for name, per in r["scores"].items():
+        for view, s in per.items():
+            low = f" low={s['low']}" if s["low"] else ""
+            print(f"{name} {view}: {s['seconds']}s lost={s['rebuilt_error']}{low} scores={s['scores']}")
+    for p in r["sheets"].values():
+        print(p)
+    print(f"{r['out']}/scores.json")
+
+
 def cmd_op(a):
     """`hdart op list [prefix]`, `hdart op show <name>`, `hdart op call <name> key=value ...` against the Studio."""
     from hdart.core import ops
@@ -154,7 +166,14 @@ def main(argv=None):
     bk.add_argument("--dry-run", action="store_true", help="only count what would be copied")
     bk.set_defaults(fn=cmd_backup)
 
-    op = sub.add_parser("op", help="call the running Studio's ops: list [prefix], show <name>, call <name> key=value ...",
+    cb = sub.add_parser("cut-bench", help="CPU check of the puppet cut: a sheet per build (fit, landmarks, rebuilt) + scores.json")
+    cb.add_argument("builds", nargs="*", help="e.g. elf.female (default: every build with approved front and back figures)")
+    cb.add_argument("--out", help="output folder (default: <data>/work/review/<date>-cut-bench)")
+    cb.add_argument("--views", default="front,back")
+    cb.add_argument("--figure", help="bench one image as a front view instead of builds")
+    cb.set_defaults(fn=cmd_cut_bench)
+
+    op = sub.add_parser("op",help="call the running Studio's ops: list [prefix], show <name>, call <name> key=value ...",
                         description="Ops of the running Studio (HD_STUDIO_URL or config [studio] url). Values are JSON "
                                     "when they parse (1, true, null, [..], {..}), else text. Flags in `list`: "
                                     "r = read-only, q = queues a job, i = returns an image.")
