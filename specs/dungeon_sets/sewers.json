@@ -195,6 +195,111 @@
       "footprint": 0.7,
       "board": "prop.flotsam",
       "biome": false
+    },
+    {
+      "id": "tile.sewers_sewer_tile_master",
+      "kind": "tile",
+      "shape": "floor",
+      "method": "master",
+      "board": "tile.sewers_floor",
+      "variants": 1,
+      "family": {
+        "prompts": [
+          "paving stones 151, arch, arches, beige, cobblestone, european, gray, grid, mosaic"
+        ],
+        "variations": [
+          {
+            "id": "v1",
+            "text": "one large crack running across"
+          },
+          {
+            "id": "v2",
+            "text": "moss growing in the joints"
+          },
+          {
+            "id": "v3",
+            "text": "a few sunken and chipped stones"
+          },
+          {
+            "id": "v4",
+            "text": "a shallow puddle"
+          },
+          {
+            "id": "v5",
+            "text": "scattered dust and small rubble"
+          },
+          {
+            "id": "v6",
+            "text": "a worn, smoother patch"
+          }
+        ],
+        "sizes": [
+          1,
+          2,
+          3,
+          4
+        ],
+        "weights": {
+          "2": 70,
+          "3": 70,
+          "4": 70
+        },
+        "palette_lock": true,
+        "template": {
+          "pattern": "image",
+          "material": "ambientcg_pavingstones151",
+          "repeats": 1,
+          "strength": 0.3,
+          "seed": 1
+        },
+        "span": "once",
+        "even_tone": 0.8
+      },
+      "prompt": "paving stones 151, arch, arches, beige, cobblestone, european, gray, grid, mosaic"
+    },
+    {
+      "id": "tile.sewers_sewer_tile_master_v1",
+      "kind": "tile",
+      "shape": "floor",
+      "method": "repaint",
+      "from": "tile.sewers_sewer_tile_master",
+      "atlas": 1,
+      "board": "tile.sewers_floor",
+      "variants": 3,
+      "prompt": "paving stones 151, arch, arches, beige, cobblestone, european, gray, grid, mosaic"
+    },
+    {
+      "id": "tile.sewers_sewer_tile_master_v2",
+      "kind": "tile",
+      "shape": "floor",
+      "method": "repaint",
+      "from": "tile.sewers_sewer_tile_master",
+      "atlas": 2,
+      "board": "tile.sewers_floor",
+      "variants": 2,
+      "prompt": "paving stones 151, arch, arches, beige, cobblestone, european, gray, grid, mosaic"
+    },
+    {
+      "id": "tile.sewers_sewer_tile_master_v3",
+      "kind": "tile",
+      "shape": "floor",
+      "method": "repaint",
+      "from": "tile.sewers_sewer_tile_master",
+      "atlas": 3,
+      "board": "tile.sewers_floor",
+      "variants": 1,
+      "prompt": "paving stones 151, arch, arches, beige, cobblestone, european, gray, grid, mosaic"
+    },
+    {
+      "id": "tile.sewers_sewer_tile_master_v4",
+      "kind": "tile",
+      "shape": "floor",
+      "method": "repaint",
+      "from": "tile.sewers_sewer_tile_master",
+      "atlas": 4,
+      "board": "tile.sewers_floor",
+      "variants": 1,
+      "prompt": "paving stones 151, arch, arches, beige, cobblestone, european, gray, grid, mosaic"
     }
   ],
   "sheet": {

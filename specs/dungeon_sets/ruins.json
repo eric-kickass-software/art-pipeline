@@ -245,6 +245,128 @@
       "board": "prop.reflecting_pool",
       "view": "seen from directly above at a steep angle, lying flat on the ground, no height",
       "biome": false
+    },
+    {
+      "from": "tile.ruins_wall_master",
+      "variants": 1,
+      "id": "tile.ruins_wall_master_var1",
+      "kind": "elevation",
+      "shape": "elevation",
+      "method": "wall_repaint",
+      "atlas": 1,
+      "prompt": "an ancient temple wall of large weathered sandstone blocks, moss and creeping vines, a carved stone cornice along the top"
+    },
+    {
+      "from": "tile.ruins_wall_master",
+      "variants": 1,
+      "id": "tile.ruins_wall_master_var2",
+      "kind": "elevation",
+      "shape": "elevation",
+      "method": "wall_repaint",
+      "atlas": 2,
+      "prompt": "an ancient temple wall of large weathered sandstone blocks, moss and creeping vines, a carved stone cornice along the top"
+    },
+    {
+      "from": "tile.ruins_wall_master",
+      "variants": 1,
+      "id": "tile.ruins_wall_master_var3",
+      "kind": "elevation",
+      "shape": "elevation",
+      "method": "wall_repaint",
+      "atlas": 3,
+      "prompt": "an ancient temple wall of large weathered sandstone blocks, moss and creeping vines, a carved stone cornice along the top"
+    },
+    {
+      "from": "tile.ruins_wall_master",
+      "variants": 1,
+      "id": "tile.ruins_wall_master_var4",
+      "kind": "elevation",
+      "shape": "elevation",
+      "method": "wall_repaint",
+      "atlas": 4,
+      "prompt": "an ancient temple wall of large weathered sandstone blocks, moss and creeping vines, a carved stone cornice along the top"
+    },
+    {
+      "from": "tile.ruins_wall_master",
+      "variants": 1,
+      "id": "tile.ruins_wall_master_doors",
+      "kind": "elevation",
+      "shape": "elevation",
+      "method": "door_repaint",
+      "prompt": "a heavy carved sandstone door"
+    },
+    {
+      "from": "tile.ruins_wall_master",
+      "variants": 1,
+      "id": "tile.ruins_wall_master_post",
+      "kind": "tile",
+      "shape": "post",
+      "height": 3.0,
+      "board": "tile.crypt_wall.post",
+      "built_from": "tile.ruins_wall_master"
+    },
+    {
+      "from": "tile.ruins_wall_master",
+      "variants": 1,
+      "id": "tile.ruins_wall_master_doorway",
+      "kind": "tile",
+      "shape": "run",
+      "opening": "door",
+      "length": 1,
+      "height": 3.0,
+      "door_height": 2.0,
+      "door_width": 1.0,
+      "thickness": 0.25,
+      "board": "tile.crypt_door",
+      "built_from": "tile.ruins_wall_master"
+    },
+    {
+      "from": "tile.ruins_wall_master",
+      "variants": 1,
+      "id": "tile.ruins_wall_master_run1",
+      "kind": "tile",
+      "shape": "run",
+      "length": 1,
+      "height": 3.0,
+      "thickness": 0.25,
+      "board": "tile.crypt_wall",
+      "built_from": "tile.ruins_wall_master"
+    },
+    {
+      "from": "tile.ruins_wall_master",
+      "variants": 1,
+      "id": "tile.ruins_wall_master_run2",
+      "kind": "tile",
+      "shape": "run",
+      "length": 2,
+      "height": 3.0,
+      "thickness": 0.25,
+      "board": "tile.crypt_wall",
+      "built_from": "tile.ruins_wall_master"
+    },
+    {
+      "from": "tile.ruins_wall_master",
+      "variants": 1,
+      "id": "tile.ruins_wall_master_run3",
+      "kind": "tile",
+      "shape": "run",
+      "length": 3,
+      "height": 3.0,
+      "thickness": 0.25,
+      "board": "tile.crypt_wall",
+      "built_from": "tile.ruins_wall_master"
+    },
+    {
+      "from": "tile.ruins_wall_master",
+      "variants": 1,
+      "id": "tile.ruins_wall_master_run4",
+      "kind": "tile",
+      "shape": "run",
+      "length": 4,
+      "height": 3.0,
+      "thickness": 0.25,
+      "board": "tile.crypt_wall",
+      "built_from": "tile.ruins_wall_master"
     }
   ],
   "sheet": {

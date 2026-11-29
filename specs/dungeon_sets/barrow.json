@@ -19,10 +19,6 @@
         ],
         "variations": [
           {
-            "id": "v1",
-            "text": "a patch of thick ice"
-          },
-          {
             "id": "v2",
             "text": "drifted snow"
           },
@@ -194,6 +190,172 @@
       "footprint": 0.8,
       "board": "prop.snow_drift",
       "biome": false
+    },
+    {
+      "id": "tile.barrow_floor_master_v1",
+      "kind": "tile",
+      "shape": "floor",
+      "method": "repaint",
+      "from": "tile.barrow_floor_master",
+      "atlas": 1,
+      "board": "tile.barrow_floor",
+      "variants": 3,
+      "prompt": "frosted pale blue-grey flagstones, ice in the cracks, a light dusting of snow, ancient burial floor"
+    },
+    {
+      "id": "tile.barrow_floor_master_v2",
+      "kind": "tile",
+      "shape": "floor",
+      "method": "repaint",
+      "from": "tile.barrow_floor_master",
+      "atlas": 2,
+      "board": "tile.barrow_floor",
+      "variants": 2,
+      "prompt": "frosted pale blue-grey flagstones, ice in the cracks, a light dusting of snow, ancient burial floor"
+    },
+    {
+      "id": "tile.barrow_floor_master_v3",
+      "kind": "tile",
+      "shape": "floor",
+      "method": "repaint",
+      "from": "tile.barrow_floor_master",
+      "atlas": 3,
+      "board": "tile.barrow_floor",
+      "variants": 1,
+      "prompt": "frosted pale blue-grey flagstones, ice in the cracks, a light dusting of snow, ancient burial floor"
+    },
+    {
+      "id": "tile.barrow_floor_master_v4",
+      "kind": "tile",
+      "shape": "floor",
+      "method": "repaint",
+      "from": "tile.barrow_floor_master",
+      "atlas": 4,
+      "board": "tile.barrow_floor",
+      "variants": 1,
+      "prompt": "frosted pale blue-grey flagstones, ice in the cracks, a light dusting of snow, ancient burial floor"
+    },
+    {
+      "from": "tile.barrow_wall_master",
+      "variants": 1,
+      "id": "tile.barrow_wall_master_var1",
+      "kind": "elevation",
+      "shape": "elevation",
+      "method": "wall_repaint",
+      "atlas": 1,
+      "prompt": "an ancient barrow wall of rough pale blue-grey stones packed with frozen earth, frost and hanging icicles along a stone lintel top"
+    },
+    {
+      "from": "tile.barrow_wall_master",
+      "variants": 1,
+      "id": "tile.barrow_wall_master_var2",
+      "kind": "elevation",
+      "shape": "elevation",
+      "method": "wall_repaint",
+      "atlas": 2,
+      "prompt": "an ancient barrow wall of rough pale blue-grey stones packed with frozen earth, frost and hanging icicles along a stone lintel top"
+    },
+    {
+      "from": "tile.barrow_wall_master",
+      "variants": 1,
+      "id": "tile.barrow_wall_master_var3",
+      "kind": "elevation",
+      "shape": "elevation",
+      "method": "wall_repaint",
+      "atlas": 3,
+      "prompt": "an ancient barrow wall of rough pale blue-grey stones packed with frozen earth, frost and hanging icicles along a stone lintel top"
+    },
+    {
+      "from": "tile.barrow_wall_master",
+      "variants": 1,
+      "id": "tile.barrow_wall_master_var4",
+      "kind": "elevation",
+      "shape": "elevation",
+      "method": "wall_repaint",
+      "atlas": 4,
+      "prompt": "an ancient barrow wall of rough pale blue-grey stones packed with frozen earth, frost and hanging icicles along a stone lintel top"
+    },
+    {
+      "from": "tile.barrow_wall_master",
+      "variants": 1,
+      "id": "tile.barrow_wall_master_doors",
+      "kind": "elevation",
+      "shape": "elevation",
+      "method": "door_repaint",
+      "prompt": "a heavy stone slab door with carved runes"
+    },
+    {
+      "from": "tile.barrow_wall_master",
+      "variants": 1,
+      "id": "tile.barrow_wall_master_post",
+      "kind": "tile",
+      "shape": "post",
+      "height": 3.0,
+      "board": "tile.crypt_wall.post",
+      "built_from": "tile.barrow_wall_master"
+    },
+    {
+      "from": "tile.barrow_wall_master",
+      "variants": 1,
+      "id": "tile.barrow_wall_master_doorway",
+      "kind": "tile",
+      "shape": "run",
+      "opening": "door",
+      "length": 1,
+      "height": 3.0,
+      "door_height": 2.0,
+      "door_width": 1.0,
+      "thickness": 0.25,
+      "board": "tile.crypt_door",
+      "built_from": "tile.barrow_wall_master"
+    },
+    {
+      "from": "tile.barrow_wall_master",
+      "variants": 1,
+      "id": "tile.barrow_wall_master_run1",
+      "kind": "tile",
+      "shape": "run",
+      "length": 1,
+      "height": 3.0,
+      "thickness": 0.25,
+      "board": "tile.crypt_wall",
+      "built_from": "tile.barrow_wall_master"
+    },
+    {
+      "from": "tile.barrow_wall_master",
+      "variants": 1,
+      "id": "tile.barrow_wall_master_run2",
+      "kind": "tile",
+      "shape": "run",
+      "length": 2,
+      "height": 3.0,
+      "thickness": 0.25,
+      "board": "tile.crypt_wall",
+      "built_from": "tile.barrow_wall_master"
+    },
+    {
+      "from": "tile.barrow_wall_master",
+      "variants": 1,
+      "id": "tile.barrow_wall_master_run3",
+      "kind": "tile",
+      "shape": "run",
+      "length": 3,
+      "height": 3.0,
+      "thickness": 0.25,
+      "board": "tile.crypt_wall",
+      "built_from": "tile.barrow_wall_master"
+    },
+    {
+      "from": "tile.barrow_wall_master",
+      "variants": 1,
+      "id": "tile.barrow_wall_master_run4",
+      "kind": "tile",
+      "shape": "run",
+      "length": 4,
+      "height": 3.0,
+      "thickness": 0.25,
+      "board": "tile.crypt_wall",
+      "built_from": "tile.barrow_wall_master"
     }
   ],
   "sheet": {

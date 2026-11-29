@@ -868,6 +868,24 @@
   },
   "ui/ui.action.draw": {
    "subject": "a fan of three face-down playing cards with ornate gold backs"
+  },
+  "portraits/portrait.elf.support.alchemist.f": {
+   "subject": "a female elf alchemist with a leather apron and brass goggles. Tools are shoved in the pocket of her apron, and she is inspecting a glowing flask, long pointed elf ears, slender graceful features, high cheekbones"
+  },
+  "portraits/portrait.elf.support.alchemist.m": {
+   "subject": "a male elf alchemist with a leather apron and brass goggles. Tools are shoved in the pocket of her apron, and she is inspecting a glowing flask, long pointed elf ears, slender graceful features, high cheekbones"
+  },
+  "portraits/portrait.elf.support.warden.m": {
+   "subject": "a male elf warden druid in moss-green robes with a crown woven of thorny vines. He is holding a staff carved with runes, long pointed elf ears, slender graceful features, high cheekbones"
+  },
+  "portraits/portrait.elf.support.warden.f": {
+   "subject": "a female elf warden druid in moss-green robes, headdress with two small ram horns. She is holding a staff carved with runes, long pointed elf ears, slender graceful features, high cheekbones"
+  },
+  "portraits/portrait.elf.ranged.necromancer.f": {
+   "subject": "a female elf necromancer in black tattered robes with long dark hair, she is pointing a small wand made from a shaft of bone with a crimson gem at its tip towards the camera in an aggressive manner, a green air of rot and decay lingers around the necromancer, long pointed elf ears, slender graceful features, high cheekbones"
+  },
+  "portraits/portrait.elf.melee.weaponmaster.f": {
+   "subject": "a female dark elf weapon master, thin light scar on her cheek can be seen on her dark grey-purple complexion, she is wearing scantily clad armor and she is holding a giant great sword which is slung over her shoulder, she has an intense and fierce look on her face, she has long pale grey hair, long pointed elf ears, slender graceful features, high cheekbones"
   }
  },
  "_house_style": "Portraits: 'semireal' (Eric, 2026-11-01: 'that top row is gold'). Reference: specs/limner_refs/semireal.jpg (seed 11, 832x1024, 4 steps, no LoRA). Change the house style only on purpose.",
