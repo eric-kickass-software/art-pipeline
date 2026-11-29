@@ -27,7 +27,7 @@ from hdart.imaging.levels import blank_face, skin_cut, skin_key, skin_mask
 
 S, SHEET, GAP, MARGIN = rig.S, 1024, 14, 24
 D_FIGURE, D_COMPLETE = 0.8, 0.9
-D_ART, D_ART_SEX, D_BLANK, FACE_INSET = 0.6, 0.75, 0.6, 14   # figure pass over mannequin art (unisex, gendered); face removal
+D_ART, D_ART_SEX, D_BLANK, FACE_INSET = 0.6, 0.75, 0.35, 14   # figure pass over mannequin art (unisex, gendered); face removal (light: more redraws eyes)
 OUTLINE_W, OUTLINE_BAND = 4, 7
 LINE = (40, 32, 30)
 BRIEFS = ((92, 94, 100), (176, 178, 184))
@@ -362,25 +362,181 @@ def line_width(a, px, med, most=FACE_INSET) -> int:
     return most
 
 
-def blank_head(parts, spec_, fig_px, prompt, seed, tag):
-    """Takes the face off: the head's inside filled from its own skin shading (dark lines, teeth and eyes left out of the
-    average), then a light pass redraws it, so nothing is left for FLUX to keep. The ears lie outside and stay. The
-    inside reaches up to the head's outline (its measured width + 2 px), whatever the head's size: on a three-quarter
-    head the far eye, the nose and the mouth corner sit right at the edge."""
-    head = parts["head"][0]; a = head[..., 3] > 127
-    tpl = pt.render(spec_, "front", S)["head"][0][..., 3] > 127   # the head as painted, without the ears beyond the template
-    near = imageops.grow(tpl, FACE_INSET); box, _ = rig.head_box({"head": head})
-    px = fig_px.astype(float); core = imageops.erode_cross(a, FACE_INSET) & near
+# Face feature removal. Sizes are in face units s (the mean of the eye spacing and the eyes-to-mouth distance, from the
+# template's face guides), so semichibi and anime heads tune alike. Areas are (left, right, up, down) extents.
+FEATURES = dict(
+    eye=(0.75, 0.55, 0.8, 0.4),           # each eye with its brow
+    nose=(0.45, 0.4, 0.3, 0.3), nose_at=0.55, nose_dx=0.1,   # between the eyes and the mouth, toward the facing side
+    mouth=(0.65, 0.85, 0.45, 0.45), mouth_dx=0.2,            # wide: tusks and a grin reach past the guide
+    reach=0.12,       # a mark may run this far past its area
+    out_max=0.5,      # a dark line with more than this share beyond reach runs on out of the face (jaw, neck): stays
+    halo=0.1, halo_c=14,   # the soft pixels around a mark that go with it (this far from the skin colour)
+    white=0.2, white_sat=0.1,   # eye whites (near-neutral, light) next to a mark go with it
+    strong_l=0.6, strong_c=80,  # a mark: this much darker than the local skin, or this far from its colour
+    weak_l=0.86, weak_c=38,     # its soft edge
+    skin_hue=0.3, hl_hue=0.12, rim_hue=0.3,   # skin tone; a lighter shade of it is shine (rim light near the outline)
+    grow=0.06, sig=0.07)        # mask growth; the local skin colour's blur
+
+
+def _blur(a, sigma):
+    """A Gaussian-like blur in float (three box passes, edges clamped)."""
+    r = max(1, int(round(sigma * 0.9)))
+    for _ in range(3):
+        p = np.pad(a, ((r + 1, r), (r + 1, r)), mode="edge"); c = p.cumsum(0).cumsum(1); k = 2 * r + 1
+        a = (c[k:, k:] - c[:-k, k:] - c[k:, :-k] + c[:-k, :-k]) / (k * k)
+    return a
+
+
+def _smooth_fill(px, w, sigma):
+    """Every pixel's colour from the weighted pixels `w` near it (normalized convolution, widening until all are
+    reached): the skin's own shading carried across a hole."""
+    out = np.zeros_like(px); done = np.zeros(w.shape, bool); s = sigma
+    for _ in range(8):
+        wt = _blur(w.astype(float), s)
+        col = np.dstack([_blur(px[..., i] * w, s) for i in range(3)]) / np.maximum(wt, 1e-9)[..., None]
+        take = ~done & (wt > 0.02); out[take] = col[take]; done |= take
+        if done.all():
+            break
+        s *= 2
+    out[~done] = np.median(px[w], 0) if w.any() else px[~done]
+    return out
+
+
+def _lum(c):
+    return c @ np.array([0.3, 0.59, 0.11])
+
+
+def _chroma(c):
+    return c / np.maximum(_lum(c), 1)[..., None]
+
+
+def _label(m):
+    """Connected pieces of `m` (8 neighbours): each pixel gets its piece's smallest flat index, others -1."""
+    H, W = m.shape; big = H * W; lab = np.where(m, np.arange(H * W).reshape(H, W), big)
+    while True:
+        p = np.pad(lab, 1, constant_values=big); n = lab
+        for dy in range(3):
+            for dx in range(3):
+                n = np.minimum(n, p[dy:dy + H, dx:dx + W])
+        n = np.where(m, n, big); n = np.where(m, np.append(n.ravel(), big)[n], big)   # jump to the label's label
+        if (n == lab).all():
+            return np.where(m, lab, -1)
+        lab = n
+
+
+def _reconstruct(seed, within):
+    """The pieces of `within` (8 neighbours) that hold a seed pixel."""
+    cur = seed & within
+    while True:
+        nxt = imageops.grow(cur, 1) & within
+        if (nxt == cur).all():
+            return cur
+        cur = nxt
+
+
+def _inset(a, n):
+    """How far in from the silhouette each pixel of `a` lies (1 = on it; cross and square steps alternate, so the
+    distance is near-round), capped at n + 1."""
+    d = np.zeros(a.shape, int); cur = a.copy()
+    for i in range(1, n + 1):
+        d[cur] = i; cur = imageops.erode_cross(cur, 1) if i % 2 else imageops.erode(cur, 1)
+    d[cur] = n + 1
+    return d
+
+
+def face_zone(fc: dict, shape: tuple, off=(0, 0)) -> tuple:
+    """Where the features are: the union of each eye with its brow, the nose and the mouth (FEATURES), each also reaching
+    toward the facing side up to the silhouette (on the three-quarter view the far eye, the nose tip and the mouth corner
+    sit at the edge). `fc` is the head's face guides (rig px), `off` the paint-canvas corner of the array. Returns
+    (mask, face unit s in paint px)."""
+    F = FEATURES
+    e0, e1, m = (np.array(p) * S - np.array(off) for p in (fc["eyes"][0], fc["eyes"][1], fc["mouth"]))
+    if e0[0] > e1[0]:
+        e0, e1 = e1, e0
+    c = (e0 + e1) / 2; s = (np.linalg.norm(e1 - e0) + np.linalg.norm(m - c)) / 2
+    yy, xx = np.mgrid[:shape[0], :shape[1]]
+
+    def area(cx, cy, l, r, t, b):
+        rx = np.where(xx < cx, l, r) * s; ry = np.where(yy < cy, t, b) * s
+        return (np.abs((xx - cx) / rx) ** 4 + np.abs((yy - cy) / ry) ** 4 <= 1) | ((xx < cx) & (np.abs(yy - cy) <= 0.85 * ry))
+    n = c + F["nose_at"] * (m - c)
+    z = area(*e0, *F["eye"]) | area(*e1, *F["eye"]) | area(n[0] - F["nose_dx"] * s, n[1], *F["nose"])
+    return z | area(m[0] - F["mouth_dx"] * s, m[1], *F["mouth"]), s
+
+
+def feature_mask(head: np.ndarray, spec_: dict, fig_px: np.ndarray) -> dict:
+    """The face's feature marks on the front head: eyes (whites, iris, lashes), brows, nose line, mouth, teeth and tusks;
+    ears, scalp lines, the jaw, the outline and the shading stay. A mark is a piece of strong pixels (much darker than
+    the local skin, or far from its colour) touching the face zone and not running on out of it, with its soft edge and
+    the eye whites beside it. The outline (dark pixels joined to the silhouette) is never a mark; where a mark runs into
+    it, it's cut back to the measured line width. Returns full-canvas arrays: `weight` (0..1, how much each pixel takes
+    the new colour; > 0 only on the mask), `new` (skin filled from around the mask: the shading carries through; the line
+    colour where a tooth or eye white sat on the outline), `line` (pixels set to the line colour), `zone`, `marks`, and
+    `box` (the head's crop)."""
+    F = FEATURES; A = head[..., 3] > 127; ys, xs = np.nonzero(A); N = A.shape[0]
+    y0, y1, x0, x1 = max(0, ys.min() - 8), min(N, ys.max() + 9), max(0, xs.min() - 8), min(N, xs.max() + 9)
+    a = A[y0:y1, x0:x1]; px = fig_px[y0:y1, x0:x1].astype(float)
+    tpl = pt.render(spec_, "front", S)["head"][0][y0:y1, x0:x1, 3] > 127   # the head without the ears beyond the template
+    near = imageops.grow(tpl, FACE_INSET); core = imageops.erode_cross(a, FACE_INSET) & near
     med = np.median(px[core if core.any() else a], 0)
-    inside = imageops.erode_cross(a, line_width(a, px, med) + 2) & near
-    w = inside & (np.abs(px - med).sum(-1) < 110)
-    blur = lambda a: np.asarray(Image.fromarray(a.astype(np.uint8)).filter(ImageFilter.GaussianBlur(36)), float)
-    wt = blur(w * 255)[..., None]; fill = np.dstack([blur(px[..., i] * w) for i in range(3)]) * 255 / np.maximum(wt, 1)
-    soft = np.asarray(Image.fromarray((inside * 255).astype(np.uint8)).filter(ImageFilter.GaussianBlur(2)), float) / 255
-    soft = np.maximum(soft, inside)[..., None]   # full strength inside, a short feather into the outline
-    init = np.clip(px * (1 - soft) + fill * soft, 0, 255).astype(np.uint8)
-    painted = _head_run(init, box, soft[..., 0], prompt, seed, D_BLANK, tag)
-    return np.clip(px * (1 - soft) + painted * soft, 0, 255).astype(np.uint8)
+    lw = line_width(a, px, med); d = _inset(a, 3 * lw + 6); inner = d > lw + 1; ring = a & ~inner
+    zone, s = face_zone(spec_["views"]["front"]["shapes"]["head"]["face"], a.shape, (x0, y0)); zone &= near
+    sig = max(3.0, F["sig"] * s)
+    skin0 = inner & (np.abs(px - med).sum(-1) < 110) & (_lum(px) > 0.6 * _lum(med)) & \
+        (np.abs(_chroma(px) - _chroma(med)).sum(-1) < F["skin_hue"])   # a skin tone, lit or shaded
+    skin = skin0
+    for _ in range(2):   # the local skin colour, then again without the marks it found
+        L = _smooth_fill(px, skin, sig)
+        ratio = _lum(px) / np.maximum(_lum(L), 1); dist = np.sqrt(((px - L) ** 2).sum(-1))
+        strong = inner & ((ratio < F["strong_l"]) | (dist > F["strong_c"]))
+        weak = inner & ((ratio < F["weak_l"]) | (dist > F["weak_c"]))
+        skin = skin0 & ~weak
+    hue = np.abs(_chroma(px) - _chroma(L)).sum(-1)
+    shine = (ratio > 1) & ((hue < F["hl_hue"]) | ((hue < F["rim_hue"]) & (d <= 3 * lw + 6)))
+    darkish = ratio < F["weak_l"]
+    edge = _reconstruct(ring & darkish, darkish & (d <= 2 * lw + 2))   # the outline, a little thicker than measured
+    reach = imageops.grow(zone, max(1, int(F["reach"] * s)))
+    st = strong & ~shine & ~edge; lab = _label(st); ids = np.maximum(lab, 0)
+    tot = np.bincount(ids[st], minlength=lab.size); out = np.bincount(ids[st & ~reach], minlength=lab.size)
+    inz = np.bincount(ids[st & zone], minlength=lab.size)
+    keep = (inz > 0) & (out <= F["out_max"] * np.maximum(tot, 1))
+    kept = st & keep[ids]
+    soft_edge = inner & ~edge & (weak | (dist > F["halo_c"]))   # the light halo a sharpened line has goes with it too
+    marks = kept | _reconstruct(kept, soft_edge & imageops.grow(kept, max(2, int(round(F["halo"] * s)))))
+    white = ((px.max(-1) - px.min(-1)) < F["white_sat"] * np.maximum(px.max(-1), 1)) & (ratio > 0.95) & (_lum(px) > 140)
+    marks |= _reconstruct(marks, white & inner & imageops.grow(marks, max(2, int(F["white"] * s))))
+    mask = (imageops.grow(marks, max(2, int(round(F["grow"] * s)))) |
+            (imageops.grow(marks, 2 * lw + 3) & edge & (d <= 2 * lw + 3))) & inner
+    lined = ring & (ratio < 0.55)
+    line_col = np.median(px[lined], 0) if lined.any() else np.array(LINE, float)
+    on_line = imageops.grow(mask, 2) & a & (d <= lw) & (ratio > 0.9) & (dist > F["strong_c"])   # a tooth or eye white
+    new = _smooth_fill(px, skin & ~mask, sig); new[on_line] = line_col
+    weight = np.zeros(a.shape); m = mask.copy()
+    for _ in range(3):   # feathered toward the face, full strength toward the outline (the old line must not show)
+        weight += m / 3; m = imageops.erode_cross(m, 1)
+    weight[mask & (d <= lw + 4)] = 1; weight[on_line] = 1
+
+    def full(x):
+        o = np.zeros((N, N) + x.shape[2:], x.dtype); o[y0:y1, x0:x1] = x
+        return o
+    return dict(weight=full(weight), new=full(new), line=full(on_line), zone=full(zone), marks=full(marks),
+                box=(x0, y0, x1, y1))
+
+
+def blank_head(parts, spec_, fig_px, prompt, seed, tag):
+    """Takes the face's feature marks off the front head (feature_mask): the mask is filled from the skin around it,
+    then a light FLUX pass on the mask alone settles it. Everything else (ears, scalp lines, outline, shading) stays
+    exactly as in `fig_px`. Returns (the blanked RGB, the bool mask of the pixels that changed); `fig_px` under that
+    mask is the removed face."""
+    head = parts["head"][0]; fm = feature_mask(head, spec_, fig_px)
+    w = fm["weight"]; changed = w > 0; px = fig_px.astype(float)
+    init = np.clip(px * (1 - w[..., None]) + fm["new"] * w[..., None], 0, 255).astype(np.uint8)
+    box, _ = rig.head_box({"head": head})
+    painted = _head_run(init, box, w, prompt, seed, D_BLANK, tag).astype(float)
+    out = np.clip(px * (1 - w[..., None]) + painted * w[..., None], 0, 255).astype(np.uint8)
+    out[fm["line"]] = init[fm["line"]]   # the outline where a tooth or eye white sat on it stays the line colour
+    assert (out[~changed] == fig_px[~changed]).all(), "face removal changed pixels outside its mask"
+    return out, changed
 
 
 def complete_pass(order, lay, inits, fig_px, vis, prompt, seed, tag, refs=(), denoise=None):
@@ -578,7 +734,7 @@ def _paint_one(build, d, cid, sd, spec, rendered, lays, ramp, P, guide):
                                          denoise=(D_ART if sex == "unisex" else D_ART_SEX) if man else None)
             fpaint.save(d / f"figure_{v}.png")
             if man and v == "front":
-                fig_px = blank_head(parts, spec, fig_px, P["blank"], sd, f"{build}_{cid}_blank")
+                fig_px, _ = blank_head(parts, spec, fig_px, P["blank"], sd, f"{build}_{cid}_blank")
                 Image.fromarray(fig_px).save(d / f"figure_{v}.png")
             if v == "front":
                 ref = d / "figure_front.png"

@@ -167,5 +167,42 @@ except ValueError:
 c2 = pf.paint("human.female", n=1, seed=9)[0]
 ppt.archive("human.female", c2)
 assert not (ppt.out_dir("human.female") / c2).exists() and (config.archive_dir() / "workshop" / "paint" / "human.female" / c2).exists()
+
+# face removal takes off only the feature marks: eyes, mouth, a tooth, a mark running into the outline; an ear line beside
+# the face, the outline and the soft shading stay, and nothing outside the mask changes
+import hdart.tools.character.puppet_template as pt
+from hdart.imaging import imageops
+tspec = pt.load(); hd = pt.render(tspec, "front", ppt.S)["head"][0].copy(); ha = hd[..., 3] > 127
+fc = tspec["views"]["front"]["shapes"]["head"]["face"]
+e0, e1, mo = (np.array(p) * ppt.S for p in (fc["eyes"][0], fc["eyes"][1], fc["mouth"]))
+if e0[0] > e1[0]:
+    e0, e1 = e1, e0
+s_ = (np.linalg.norm(e1 - e0) + np.linalg.norm(mo - (e0 + e1) / 2)) / 2
+yy, xx = np.mgrid[:N, :N]; hys, hxs = np.nonzero(ha)
+shade = 0.8 + 0.2 * (xx - hxs.min()) / (hxs.max() - hxs.min())        # soft light from the right
+art = np.full((N, N, 3), 255.0); art[ha] = (np.array([215, 165, 135.0]) * shade[..., None])[ha]
+h_inner = imageops.erode_cross(ha, 4); art[ha & ~h_inner] = (35, 28, 26)   # a 4 px outline
+r_ = 0.12 * s_
+eyes = np.zeros((N, N), bool)
+for e in (e0, e1):
+    eyes |= ((xx - e[0]) / r_) ** 2 + ((yy - e[1]) / (1.4 * r_)) ** 2 <= 1
+white = ((xx - e1[0] - 0.6 * r_) / (0.5 * r_)) ** 2 + ((yy - e1[1]) / (0.7 * r_)) ** 2 <= 1   # an eye white beside the iris
+mouth = (np.abs(yy - mo[1]) <= 2) & (np.abs(xx - mo[0]) <= 0.35 * s_)
+tooth = (yy > mo[1] - 0.12 * s_) & (yy < mo[1] - 2) & (np.abs(xx - mo[0] - 0.15 * s_) <= 0.05 * s_)
+row = int(e0[1] + 0.25 * s_); xl = hxs[hys == row].min()             # a mark from the outline in toward the far eye
+edge_mark = (np.abs(yy - row) <= 2) & (xx >= xl) & (xx <= xl + 0.3 * s_) & ha
+xr = hxs[hys == int(e1[1])].max()                                     # an ear line inside the head, well past the face
+ear = (np.abs(xx - (xr - 14)) <= 1) & (np.abs(yy - e1[1]) <= 0.3 * s_) & ha
+art[eyes | mouth | edge_mark | ear] = (30, 25, 25); art[white] = (245, 245, 245); art[tooth] = (240, 232, 205)
+art = art.astype(np.uint8)
+new, gone = ppt.blank_head({"head": (hd,)}, tspec, art, "blank", 1, "test_blank")
+for name, m in (("eyes", eyes), ("eye white", white), ("mouth", mouth), ("tooth", tooth), ("edge mark", edge_mark & imageops.erode_cross(ha, 6))):
+    assert gone[m].mean() > 0.98, (name, gone[m].mean())
+assert not gone[ear].any(), "the ear line stays"
+outer = ha & ~imageops.erode_cross(ha, 3)
+assert not gone[outer].any() and (new[outer] == art[outer]).all(), "the outline stays"
+assert (new[~gone] == art[~gone]).all()
+sk = np.array([215, 165, 135.0]) * shade[..., None]                  # the filled face is skin, shaded as around it
+assert np.abs(new[eyes | mouth | tooth].astype(float) - sk[eyes | mouth | tooth]).sum(-1).mean() < 40
 fake.stop(); shutil.rmtree(tmp)
 print("ok")

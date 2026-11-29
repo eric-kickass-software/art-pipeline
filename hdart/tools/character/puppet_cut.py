@@ -505,8 +505,10 @@ def cut(build: str, seed: int = 1, blank: bool = True) -> str:
             px = c.rgb
             store.progress(d, 2 + 2 * i, 5, f"hidden ends ({view})", seed)
             if blank and view == "front":
-                px = ppt.blank_head(parts, out_spec, px, P["blank"], seed, f"{build}_{cid}_blank")
+                px, face = ppt.blank_head(parts, out_spec, px, P["blank"], seed, f"{build}_{cid}_blank")
                 Image.fromarray(px).save(d / "blank_front.png")
+                face_px = np.zeros(c.rgb.shape[:2] + (4,), np.uint8); face_px[face, :3] = c.rgb[face]; face_px[face, 3] = 255
+                Image.fromarray(face_px).save(d / "face_front.png")   # the removed face, for a swappable face layer
             csheet, raw = ppt.complete_pass(order, ppt.layout(parts, order, V), inits, px, c.own, P[view]["complete"], seed,
                                             f"{build}_{cid}_{view}_cmp", [d / f"figure_{view}.png"], denoise=D_HIDDEN)
             csheet.save(d / f"sheet_{view}.png")
