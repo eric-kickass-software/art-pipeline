@@ -647,7 +647,8 @@ def carried_joints(build: str, view: str, s: dict | None = None) -> dict | None:
     """The joints an approved legs twin of a view should get, or None when it isn't a twin or its original has no
     saved joints: the original's saved joints (arms, neck, pelvis, crotch) moved from the original's placement to the
     twin's through the file's px (the same art pixels; the twin's figure box can differ by a few px), the legs' pivot /
-    mid / end / tip from the guide's joints in the twin's meta. Rig px, joints_of's shape."""
+    mid / end / tip from the guide's joints in the twin's meta. Rig px, joints_of's shape, kept on the rig canvas (a
+    joint mapped past its edge would make save_joints refuse the lot)."""
     s = s or ws.load_state(); f = races.approved(s, build, view)
     m = s["builds"].get(build, {}).get(view, {}).get("meta", {}).get(f or "", {}).get("legs")
     if not m:
@@ -658,12 +659,13 @@ def carried_joints(build: str, view: str, s: dict | None = None) -> dict | None:
     h = height_of(build)
     oc, ob = placed(ws.ai_dir() / m["of"], view, h)
     tc, tb = tuple(m["placed"]["crop"]), tuple(m["placed"]["box"])
-    move = lambda p: rig_px(file_px(p, oc, ob), tc, tb)
+    on = lambda q: [min(max(float(c), 0.0), float(rig.PX)) for c in q]
+    move = lambda p: on(rig_px(file_px(p, oc, ob), tc, tb))
     J = {}
     for k, v in e["joints"].items():
         J[k] = {j: move(q) for j, q in v.items()} if isinstance(v, dict) else move(v)
     for leg, pts in m["joints"].items():
-        J[leg] = {j: list(q) for j, q in pts.items()}
+        J[leg] = {j: on(q) for j, q in pts.items()}
     return J
 
 
@@ -671,13 +673,16 @@ def carry_joints(build: str, view: str) -> dict:
     """Job "race_legs_joints": after a legs twin of `view` is approved, the twin gets its original's saved joints with
     the legs' from the guide (carried_joints), saved for the twin's file through puppet_cut.save_joints. The twin's
     fit runs first when it has no proposal yet (puppet_cut.propose, CPU, about 40 s a view). Returns {"view", "file",
-    "carried": bool, "moved"} (carried False: not a twin, or its original had no saved joints)."""
+    "carried": bool, "moved"} (carried False: not a twin, or its original had no saved joints, or another figure was
+    approved while the fit ran: save_joints saves for whatever is approved then)."""
     from hdart.tools.character import puppet_cut as pc
-    f = races.approved(ws.load_state(), build, view)
-    J = carried_joints(build, view)
+    s = ws.load_state(); f = races.approved(s, build, view)   # one read: the file and its joints from the same state
+    J = carried_joints(build, view, s)
     if J is None:
         return {"view": view, "file": f, "carried": False}
     pc.propose(build)
+    if races.approved(ws.load_state(), build, view) != f:
+        return {"view": view, "file": f, "carried": False, "note": "another figure was approved meanwhile: not saved"}
     e = pc.save_joints(build, view, J)
     return {"view": view, "file": f, "carried": True, "moved": e["moved"]}
 

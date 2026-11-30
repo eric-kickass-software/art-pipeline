@@ -159,7 +159,7 @@ function side() {
     + (dirty(v) ? ` · <span style="color:var(--warn)">unsaved moves</span>` : "")
     + (r ? ` · rebuilt error ${r.rebuilt_error}` : "") + (d.others && d.others.length ? ` · joints also saved for ${d.others.length} other figure${d.others.length > 1 ? "s" : ""}` : "");
   $("jcList").innerHTML = `<div class="jcrow jchead"><span>joint</span><span title="canvas px between the joint and the border its two parts share">off the border</span></div>`
-    + names(J).map(n => { const m = miss[n], round = n.endsWith(".pivot") && n.startsWith("arm");
+    + names(J).map(n => { const m = miss[n], round = n.endsWith(".pivot");   // shoulders and hips: a disc's rim
       const val = round ? `<span class="hint" title="a round joint: its border isn't a line">round</span>` : m == null ? "–" : `${m} px`;
       return `<div class="jcrow ${mv.includes(n) ? "mv" : ""} ${JC.hover === n ? "on" : ""}" data-jcn="${n}"><span>${esc(label(v, n))}</span><span ${!round && m > 6 ? `style="color:var(--warn)"` : ""}>${val}</span></div>`; }).join("");
   $("jcList").querySelectorAll("[data-jcn]").forEach(r => { r.onmouseenter = () => { JC.hover = r.dataset.jcn; draw(); }; r.onmouseleave = () => { JC.hover = null; draw(); }; });

@@ -45,4 +45,19 @@ V = pt.load()["views"]["front"]; e = V["joints"]["legA"]["end"]
 jc = cut_bench.joint_check(V, {"legA": {"end": [e[0] + 3, e[1] + 4]}})
 assert jc["px"]["legA.end"] == 10.0 and jc["worst"] == "legA.end" and jc["max"] == 10.0, jc
 assert sum(v > 0 for v in jc["px"].values()) == 1 and len(jc["px"]) == 4 * 4 + 3 and jc["mean"] == round(10 / 19, 1)
+
+# `kept`: the cut is made with Eric's joints, but joint_check compares the proposal's fitted joints with his (not the
+# moved view with itself, always 0), and fits / rig_from come from the proposal (the cut has no fits)
+from hdart.tools.character import puppet_cut as pc
+prop = {"key": "k", "V": V, "scores": {"torso": 0.9}, "extras": {}, "body": None, "how": {"neck": "measured"},
+        "fits": {"torso": {"s_len": 1.013, "s_wid": 0.987}}}
+saved = {"joints": pc.merged_joints(V, {"legA": {"end": [e[0] + 3, e[1] + 4]}}), "moved": ["legA.end"], "saved": "now"}
+pc.figures = lambda b: {"front": fig, "back": fig}
+pc.proposal_for = lambda spec, v, path, h=1.0: prop if v == "front" else None
+pc.saved_joints = lambda b, v, s=None: saved if v == "front" else None
+r = cut_bench.bench(["elf.female"], out=tmp / "kept", views=("front",), kept=True)
+sk = r["scores"]["elf.female"]["front"]
+assert sk["joint_check"]["max"] == 10.0 and sk["joint_check"]["worst"] == "legA.end", sk["joint_check"]
+assert sk["fits"] == {"torso": {"s_len": 1.01, "s_wid": 0.99}} and sk["rig_from"] == {"neck": "measured"}, (sk["fits"], sk["rig_from"])
+assert sk["rebuilt_error"] == 0, sk["rebuilt_error"]
 print("ok")

@@ -126,6 +126,17 @@ assert c["carried"] and saved[0] == ("propose", B)
 J = saved[1][2]
 assert J["armA"] == JORIG["armA"] and J["neck"] == JORIG["neck"] and J["crotch"] == JORIG["crotch"]
 assert J["legA"] == m["legs"]["joints"]["legA"] and J["legB"] != JORIG["legB"]
+# a joint mapped past the rig canvas is kept on it (save_joints refuses points off it, and the job would fail)
+with ws.edit_state() as s_:
+    s_["builds"][B]["cut_joints"][F]["joints"] = {**JORIG, "neck": [-40.0, 700.0]}
+assert fl.carried_joints(B, "front")["neck"] == [0.0, float(rig.PX)]
+with ws.edit_state() as s_:
+    s_["builds"][B]["cut_joints"][F]["joints"] = JORIG
+# another figure approved while the fit runs: nothing is saved (save_joints would save it for that file)
+puppet_cut.propose = lambda build: races.approve_race(B, "front", F) or {}
+c2 = fl.carry_joints(B, "front")
+assert c2["carried"] is False and c2["file"] == t and "meanwhile" in c2["note"] and len(saved) == 2
+races.approve_race(B, "front", t); puppet_cut.propose = lambda build: saved.append(("propose", build)) or {}
 # a back twin: its original has no saved joints, so nothing is carried (the fit proposes as usual)
 races.approve_race(B, "back", r["back"]["twins"][0])
 assert ws.load_state()["builds"][B]["front"]["approved"] == t
