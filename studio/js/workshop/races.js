@@ -5,6 +5,7 @@ import { get, post } from "../api.js";
 import { stripHtml } from "../ramp-chips.js";
 // <imports>
 import { $, esc, guard, img, jobs, openInEditor, queue } from "./common.js";
+import { cutState, openJoints } from "./joints.js";
 // </imports>
 const ORDER = ["medium", "style", "proportions", "view", "rendering", "framing", "world"];
 // ------------------------------------------------------------------ races
@@ -105,8 +106,10 @@ function cutRow(sex) {   // the cut step: the approved figure pair becomes the p
       to it, only the hidden joint ends are painted; ~2 min</span></div>
     <div class="row"><label>Seed</label><input data-cutseed="${sex}" type="number" value="1" style="max-width:80px">
       <label class="chip" title="Faces are their own layers (Face tab): the front head is painted blank"><input type="checkbox" data-cutblank="${sex}" style="width:auto" checked> blank face</label>
-      ${ready ? `<button class="primary" data-cut="${sex}">Cut the approved figure into a puppet</button>`
-              : `<span class="hint">Approve this build's figure front and back first.</span>`}</div>`;
+      ${ready ? `<button class="primary" data-cut="${sex}">Cut the approved figure into a puppet</button>
+                 <button data-cutjoints="${sex}" title="See where the fit puts the joints and nudge the ones that are off; the cut uses the saved joints">Check joints</button>`
+              : `<span class="hint">Approve this build's figure front and back first.</span>`}</div>
+    ${ready ? `<div class="row" style="margin-top:0">${cutState(`${RC.race}.${sex}`)}</div>` : ""}`;
 }
 function paintBlock(sex) {   // the Paint step: the clean template painted as this build (figure first, then hidden areas)
   const p = (RC.paint || {})[sex], build = `${RC.race}.${sex}`, ps = RC.pspec;
@@ -169,6 +172,7 @@ function renderRaceGrid() {
   document.querySelectorAll("[data-cut]").forEach(btn => btn.onclick = guard(async () => {
     const sex = btn.dataset.cut, seed = +document.querySelector(`[data-cutseed="${sex}"]`).value;
     await queue([{ kind: "cut", build: `${RC.race}.${sex}`, seed, blank: document.querySelector(`[data-cutblank="${sex}"]`).checked, label: `${RC.race} · ${sex} · cut` }]); }));
+  document.querySelectorAll("[data-cutjoints]").forEach(btn => btn.onclick = guard(() => openJoints(`${RC.race}.${btn.dataset.cutjoints}`)));
   document.querySelectorAll("[data-ppapp]").forEach(btn => btn.onclick = guard(async () => {
     await post("character.approve_paint", { build: `${RC.race}.${btn.dataset.sex}`, candidate: btn.dataset.ppapp, on: btn.dataset.on === "1" }); await loadRace(); }));
   document.querySelectorAll("[data-pparc]").forEach(btn => btn.onclick = guard(async () => {

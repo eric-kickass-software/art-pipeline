@@ -212,3 +212,24 @@ table.board tr.slot td { color:var(--accent); font-size:11px; text-transform:upp
 .lubadge { position:absolute; top:6px; right:6px; padding:1px 7px; border-radius:9px; font-size:11px; font-weight:600;
   background:var(--warn); color:#2a1d00; cursor:help; z-index:1; }
 .lupair { text-align:center; margin-top:3px; color:var(--warn); max-width:220px; margin-left:auto; margin-right:auto; }
+/* the joint check (Race tab, js/workshop/joints.js): a full-window panel over the tab */
+.jc { position:fixed; inset:0; z-index:30; background:var(--bg); display:flex; flex-direction:column; }
+.jc[hidden], .jc [hidden] { display:none !important; }
+.jcbar { display:flex; gap:6px; align-items:center; flex-wrap:wrap; padding:8px 14px; background:var(--panel); border-bottom:1px solid var(--line); }
+.jcbar button { width:auto; } .jcbar b { color:var(--accent); margin-right:8px; }
+.jcviews { display:inline-flex; gap:2px; margin-right:8px; } .jcviews button.on { border-color:var(--accent); color:var(--accent); }
+button.unsaved { box-shadow:0 0 0 2px var(--warn); } .jcmsg { margin-left:6px; }
+.jcbody { flex:1; display:flex; gap:10px; padding:10px 14px; min-height:0; }
+.jcstage { flex:1; position:relative; min-width:0; display:flex; justify-content:center; align-items:flex-start; }
+#jcCv { touch-action:none; cursor:grab; border-radius:4px; } #jcCv.stale, #jcPosed.stale { opacity:.55; transition:opacity .2s; }
+.jczoom { position:absolute; right:8px; top:8px; display:flex; flex-direction:column; gap:3px; } .jczoom button { width:32px; padding:3px 0; }
+.jcbusy, .jcwait { position:absolute; left:50%; transform:translateX(-50%); padding:5px 12px; border-radius:6px; background:rgba(0,0,0,.75); color:#fff; }
+.jcbusy { top:10px; } .jcwait { top:45%; font-size:14px; }
+.jcside { width:300px; flex:none; overflow-y:auto; display:flex; flex-direction:column; gap:8px; }
+.jcposed { text-align:center; } .jcposed img { width:288px; height:288px; background:#c4c6cc; border-radius:4px; image-rendering:auto; }
+.jclist { display:flex; flex-direction:column; }
+.jcrow { display:flex; justify-content:space-between; padding:1px 6px; border-radius:3px; }
+.jcrow.jchead { color:var(--muted); font-size:11px; } .jcrow.mv span:first-child { color:#ff8a3d; } .jcrow.on { background:var(--card); }
+.jcask { position:absolute; inset:0; background:#0008; display:grid; place-items:center; z-index:2; }
+.jcask > div { background:var(--panel); border:1px solid var(--line); border-radius:8px; padding:14px 18px; max-width:360px; }
+.jcask button { width:auto; }
