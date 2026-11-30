@@ -15,10 +15,10 @@ os.environ["HD_DATA"] = str(tmp)
 spec = pt.load(); S = rig.S; N = rig.N
 
 
-def figure(view, swing_deg=18, grow=6, ear=True, tail=False):
+def figure(view, swing_deg=18, grow=6, ear=True, tail=False, belly=0):
     """A stand-in figure on white, 1024 px: the template's parts in a flat skin tone with a dark outline, the limbs
-    `grow` px thicker, armB swung, an ear sticking out of the head; `tail`: a ponytail hanging from the head behind
-    armB's shoulder, beside the torso."""
+    `grow` px thicker (the torso `belly` px), armB swung, an ear sticking out of the head; `tail`: a ponytail hanging
+    from the head behind armB's shoulder, beside the torso."""
     V = spec["views"][view]; parts = pt.render(spec, view, S); order = V["order"]
     piv = complex(*(np.array(rig.joint(V, V["limbs"]["armB.upper"]["from"]), float) * S)); rot = np.exp(1j * np.radians(swing_deg))
     yy, xx = np.mgrid[:N, :N]; c = xx + 1j * yy; sil = np.zeros((N, N), bool)
@@ -26,7 +26,7 @@ def figure(view, swing_deg=18, grow=6, ear=True, tail=False):
         q = (c - piv) / rot + piv if n.startswith("armB") else c
         x = np.clip(np.round(q.real).astype(int), 0, N - 1); y = np.clip(np.round(q.imag).astype(int), 0, N - 1)
         m = (parts[n][0][..., 3] > 127)[y, x]
-        sil |= imageops.grow(m, grow) if "." in n else m
+        sil |= imageops.grow(m, grow if "." in n else belly if n == "torso" else 0)
     if ear:
         ys, xs = np.nonzero(parts["head"][0][..., 3] > 127); cy = int((ys.min() + ys.max()) / 2)
         sil[cy:cy + 30, xs.max() - 80:xs.max() + 70] = True   # from well inside the head, so it is attached
@@ -99,6 +99,30 @@ assert abs((ys.max() - ys.min()) - (ys0.max() - ys0.min())) <= 6 and abs(ys.max(
 head_own = cut.own["head"]; hy, hx = np.nonzero(head_own); tx = np.nonzero(cut.shapes["head"][0][..., 3] > 127)[1]
 assert hx.max() > tx.max() + 20, "the ear beyond the head shape belongs to the head"
 ov = pc.overlay(cut); assert ov.size == (N, N)
+
+# ---- the bones own the pixels: on a figure shaped unlike the template (thick limbs, a wide torso), the border between
+# two parts that meet at a joint runs through it, on the joint's line: across the limb at elbows, knees, wrists and
+# ankles (the bisector of the two bones), the crease from the crotch through the hip joint (the template's shapes
+# would put it where they overlap: the thigh's reaches far past the knee)
+img2, _ = figure("front", grow=14, belly=16); c2 = pc.cut_view(spec, "front", img2)
+assert pc.rebuilt_error(c2) == 0
+jm = pc.joint_miss(c2)
+assert all(v is not None and v <= 2 for j, v in jm.items() if not (j.startswith("arm") and j.endswith(".pivot"))), jm
+J2 = lambda n: complex(*(rig.joint(c2.V, n) * S)); unit = lambda z: z / abs(z)
+
+
+def border(a, b):
+    n = c2.own[b]; ys, xs = np.nonzero(c2.own[a] & (np.roll(n, 1, 0) | np.roll(n, -1, 0) | np.roll(n, 1, 1) | np.roll(n, -1, 1)))
+    return xs + 1j * ys
+
+
+for k in ("armA", "armB", "legA", "legB"):
+    for j, (p, q, r), (a, b) in (("mid", ("pivot", "mid", "end"), ("upper", "lower")), ("end", ("mid", "end", "tip"), ("lower", "hand"))):
+        p, q, r = (J2(f"{k}.{x}") for x in (p, q, r)); nrm = unit(unit(q - p) + unit(r - q)); z = border(f"{k}.{a}", f"{k}.{b}")
+        assert len(z) > 10 and np.abs(((z - q) * np.conj(nrm)).real).max() <= 1.5, (k, j)
+    if k.startswith("leg"):
+        z = border("torso", f"{k}.upper"); u = unit(J2(f"{k}.pivot") - J2("crotch"))
+        assert len(z) > 10 and np.abs(((z - J2("crotch")) * np.conj(u)).imag).max() <= 1.5, k
 
 # ---- a race's height scales the placed figure
 _, small = pc.place(img, pc.figure_box(pt.render(spec, "front", S), order), 0.8)

@@ -11,13 +11,15 @@ rest pose are the approved image, pixel for pixel.
                the silhouette the fit reads (body): it stays in the art, but it can't pull the rig off the body.
   3. template  the build's own template from the fit (build_template): the base template's joints moved to the figure,
                its outlines stretched along and across each bone. Same parts, same draw order, same joint names.
-  4. cut       every figure pixel gets one owner: the fitted shapes, grown through the art (labels). A part = its own
+  4. cut       every figure pixel gets one owner: the nearest bone (in that bone's widths), and between two parts that
+               meet at a joint a line through it (labels), so the borders sit on the rig's joints. A part = its own
                pixels + the hidden end its shape reaches under parts drawn over it (parts_from); that end is the only
                thing left to paint: the torso's and head's by FLUX (puppet_paint.complete_pass), a limb's as a plain
                rounded cap in the limb's own colour.
 
     cut_view(spec, view, img, height)  -> Cut (template view, parts, visible masks, fit scores)
     overlay(cut)                       -> the cut drawn over the figure, for review
+    joint_miss(cut)                    -> how far each joint is from its two parts' border (0 = through it)
     cut(build, seed)                   -> a paint candidate (sprites/ai/paint/<build>/<id>/) from the build's approved
                                           figure front + back: same folder layout as a painted one, with its own
                                           template.json, so the editor, bands, faces and the export take it as it is
@@ -510,23 +512,123 @@ def build_template(V: dict, fits: dict, S: float) -> dict:
 
 # ----------------------------------------------------------------------------- cut
 
-def labels(order, shapes: dict, fg: np.ndarray) -> np.ndarray:
-    """Every figure pixel's part (index into `order`, -1 = background): the build's template shapes, later parts in the
-    draw order winning where they overlap, grown through the art until all of it has an owner (ears, bulk, toes)."""
-    lab = np.full(fg.shape, -1, np.int16)
+def _unit(z):
+    return z / (abs(z) or 1.0)
+
+
+def _bone_cost(P, a, b, pts, S):
+    """A limb segment's distance for points P (complex): from its bone a-b, in half-widths of its fitted outline
+    (`pts`: [t, n] in the bone's frame, rig px; each side its own, since the bone needn't run down the middle)."""
+    d = b - a; t = np.clip(((P - a) * np.conj(d)).real / max(abs(d) ** 2, 1e-9), 0, 1); r = P - (a + t * d)
+    side = lambda s: [abs(q) for u, q in pts if 0 <= u <= 1 and q * s > 0] or [abs(q) for _, q in pts] or [10.0]
+    w = np.where((r * np.conj(d)).imag > 0, np.mean(side(1)), np.mean(side(-1))) * S
+    return np.abs(r) / np.maximum(2.0, w)
+
+
+def _shape_cost(mask, P, n_edge=600):
+    """A part drawn as a filled shape (torso, head), as a bone's distance for points P: 0 at its deepest, 1 on its
+    outline, then one more per half-width (its deepest inside distance) beyond it."""
+    ys, xs = np.nonzero(mask & ~imageops.erode_cross(mask, 1)); k = np.linspace(0, len(xs) - 1, min(n_edge, len(xs))).astype(int)
+    E = xs[k] + 1j * ys[k]
+    near = lambda Z: np.concatenate([np.abs(Z[i:i + 20000, None] - E[None]).min(1) for i in range(0, len(Z), 20000)] or [[]])
+    iy, ix = np.nonzero(mask); k = np.linspace(0, len(ix) - 1, min(3000, len(ix))).astype(int)
+    w = max(2.0, float(near(ix[k] + 1j * iy[k]).max()))
+    H, W = mask.shape; inside = mask[np.clip(np.round(P.imag).astype(int), 0, H - 1), np.clip(np.round(P.real).astype(int), 0, W - 1)]
+    d = near(P)
+    return np.where(inside, 1 - d / w, 1 + d / w)
+
+
+def _cuts(V: dict, n: str, J) -> list:
+    """[(point, normal)]: the lines through part n's joints that split it from its neighbours; n may only own the
+    normal's side of each. Across the limb at elbow / knee and wrist / ankle (the bisector of the two bones), the
+    crease from the crotch through the hip joint (leg against torso), the neck's row (head against torso). The
+    shoulder has none: the arm's round end around its pivot is the arm's."""
+    def across(k, j):   # (joint, normal towards the child segment)
+        a, m, b = {"mid": ("pivot", "mid", "end"), "end": ("mid", "end", "tip")}[j]
+        p, q, r = J(f"{k}.{a}"), J(f"{k}.{m}"), J(f"{k}.{b}")
+        return q, _unit(_unit(q - p) + _unit(r - q)) if abs(_unit(q - p) + _unit(r - q)) > 0.2 else _unit(q - p)
+
+    def crease(k):      # (hip joint, normal towards the leg)
+        piv = J(f"{k}.pivot"); u = piv - J("crotch"); nrm = _unit(u) * 1j if abs(u) > 4 else 1j
+        return piv, (nrm if ((J(f"{k}.mid") - piv) * np.conj(nrm)).real >= 0 else -nrm)
+    legs = sorted(k for k in V["joints"] if k.startswith("leg"))
+    if n == "head":
+        return [(J("neck"), -1j)]
+    if n == "torso":
+        return [(J("neck"), 1j)] + [(p, -m) for p, m in map(crease, legs)]
+    k, seg = n.split(".")
+    if seg == "upper":
+        q, m = across(k, "mid")
+        return [(q, -m)] + ([crease(k)] if k in legs else [])
+    if seg == "lower":
+        (q, m), (q2, m2) = across(k, "mid"), across(k, "end")
+        return [(q, m), (q2, -m2)]
+    return [across(k, "end")]
+
+
+def labels(order, shapes: dict, fg: np.ndarray, V: dict) -> np.ndarray:
+    """Every figure pixel's part (index into `order`, -1 = background), owned by the bones: each pixel goes to the part
+    whose bone is nearest, counted in that bone's half-widths (a limb from its bone segment and the mean width of its
+    fitted outline; the torso and head from their fitted shapes, 1 on the outline). Two parts that meet at a joint are
+    split by a line through it instead (_cuts), so on a body shaped unlike the template the borders still fall at the
+    joints, not where the template's shapes overlap. A part's pieces cut off from its main one (and anything left
+    without an owner) go to the parts around them."""
+    S = shapes[order[0]][0].shape[0] / rig.PX; J = lambda n: complex(*(rig.joint(V, n) * S))
+    lab = np.full(fg.shape, -1, np.int16); ys, xs = np.nonzero(fg)
+    if not len(xs):
+        return lab
+    P = xs + 1j * ys; cost = np.empty((len(order), len(P)))
     for i, n in enumerate(order):
-        lab[fg & (shapes[n][0][..., 3] > 127)] = i
+        if n in V["limbs"]:
+            L = V["limbs"][n]; cost[i] = _bone_cost(P, J(L["from"]), J(L["to"]), L["points"], S)
+        else:
+            cost[i] = _shape_cost(shapes[n][0][..., 3] > 127, P)
+        for p, m in _cuts(V, n, J):
+            cost[i][((P - p) * np.conj(m)).real < 0] = np.inf
+    ok = np.isfinite(cost.min(0)); lab[ys[ok], xs[ok]] = cost.argmin(0)[ok]
+    allowed = np.zeros((len(order),) + fg.shape, bool); allowed[:, ys, xs] = np.isfinite(cost)
+    lab = _grow(_main_pieces(lab), fg, allowed)   # a stray's pixels go to a neighbour on the right side of the lines
+    return _grow(lab, fg)                         # and whatever none of them may own, to any neighbour
+
+
+def _grow(lab, fg, allowed=None):
+    """lab grown through the art (4 neighbours) until every figure pixel has an owner; with `allowed` ({part, y, x}),
+    a part only grows where it may own."""
     for _ in range(600):
         todo = fg & (lab < 0)
         if not todo.any():
             break
         new = lab.copy()
         for ax, sh in ((0, 1), (0, -1), (1, 1), (1, -1)):
-            r = np.roll(lab, sh, ax); take = todo & (new < 0) & (r >= 0); new[take] = r[take]
+            r = np.roll(lab, sh, ax); take = todo & (new < 0) & (r >= 0)
+            if allowed is not None:
+                y, x = np.nonzero(take); take[y, x] = allowed[r[y, x], y, x]
+            new[take] = r[take]
         if (new == lab).all():
             break
         lab = new
     return lab
+
+
+def _main_pieces(lab: np.ndarray) -> np.ndarray:
+    """lab with each part's pieces (4 neighbours) other than its biggest set to -1: nearest-bone ownership can leave a
+    stray bit of a part across a gap in the art, and a stray piece would ride along with the wrong part."""
+    ys, xs = np.nonzero(lab >= 0); y0, y1, x0, x1 = ys.min(), ys.max() + 1, xs.min(), xs.max() + 1
+    sub = np.pad(lab[y0:y1, x0:x1], 1, constant_values=-1); on = sub >= 0; H, W = sub.shape; big = H * W
+    cur = np.where(on, np.arange(big).reshape(H, W), big)
+    while True:   # each pixel: the smallest flat index of its piece (spread to equal neighbours, then jump)
+        n = cur
+        for ax, sh in ((0, 1), (0, -1), (1, 1), (1, -1)):
+            n = np.where(on & (np.roll(sub, sh, ax) == sub), np.minimum(n, np.roll(cur, sh, ax)), n)
+        n = np.where(on, np.append(n.ravel(), big)[n], big)
+        if (n == cur).all():
+            break
+        cur = n
+    for i in np.unique(sub[on]):
+        m = sub == i; ids, cnt = np.unique(cur[m], return_counts=True)
+        sub[m & (cur != ids[cnt.argmax()])] = -1
+    out = lab.copy(); out[y0:y1, x0:x1] = sub[1:-1, 1:-1]
+    return out
 
 
 def parts_from(order, shapes: dict, lab: np.ndarray) -> tuple:
@@ -549,7 +651,7 @@ def cut_view(spec: dict, view: str, img: Image.Image, height: float = 1.0) -> Cu
     V = build_template(V0, fits, S)
     one = copy.deepcopy(spec); one["views"] = {view: V}
     shapes = pt.render(one, view, S)
-    lab = labels(order, shapes, fg)
+    lab = labels(order, shapes, fg, V)
     own, alpha = parts_from(order, shapes, lab)
     return Cut(view, V, rgb, fg, shapes, own, alpha, fits, {n: round(f.score, 2) for n, f in fits.items()}, fit_fg, extras)
 
@@ -558,6 +660,26 @@ def rebuilt_error(cut: Cut) -> float:
     """Share of the figure's pixels the parts' visible areas don't give back (0 = the cut loses nothing)."""
     got = np.any(list(cut.own.values()), 0)
     return float((cut.fg & ~got).sum() / max(1, cut.fg.sum()))
+
+
+def seams(V: dict) -> list:
+    """[(joint, part, part)]: the parts that meet at each joint (the torso and an arm at the shoulder, ...)."""
+    out = [("neck", "head", "torso")]
+    for k in sorted({n.split(".")[0] for n in V["limbs"]}):
+        out += [(f"{k}.pivot", "torso", f"{k}.upper"), (f"{k}.mid", f"{k}.upper", f"{k}.lower"),
+                (f"{k}.end", f"{k}.lower", f"{k}.hand")]
+    return out
+
+
+def joint_miss(cut: Cut) -> dict:
+    """{joint: canvas px}: how far each joint is from the border its two parts share (0 = the border runs through it,
+    None = they don't touch). Shoulders are listed too, though their border is not a line (round joints)."""
+    out = {}
+    for j, a, b in seams(cut.V):
+        n = cut.own[b]; e = cut.own[a] & (np.roll(n, 1, 0) | np.roll(n, -1, 0) | np.roll(n, 1, 1) | np.roll(n, -1, 1))
+        ys, xs = np.nonzero(e); q = rig.joint(cut.V, j) * rig.S
+        out[j] = round(float(np.hypot(xs - q[0], ys - q[1]).min()), 1) if len(xs) else None
+    return out
 
 
 COLOURS = [(230, 60, 60), (60, 130, 230), (240, 160, 30), (150, 70, 210), (30, 170, 130), (220, 90, 170), (120, 150, 40)]

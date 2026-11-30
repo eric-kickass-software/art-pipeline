@@ -94,11 +94,16 @@ def bench_view(spec: dict, view: str, img: Image.Image, height: float = 1.0, lab
     ys, xs = np.nonzero(c.fg); pad = 20
     box = (max(0, xs.min() - pad), max(0, ys.min() - pad), xs.max() + pad, ys.max() + pad)
     low = {n: s for n, s in c.scores.items() if s < pc.FLAG}
+    jm = pc.joint_miss(c)   # shoulders left out of the worst: their border is round, not a line
+    miss = {j: v for j, v in jm.items() if v is not None and not (j.startswith("arm") and j.endswith(".pivot"))}
+    worst = max(miss, key=miss.get) if miss else None
     tiles = [_tile(Image.fromarray(c.rgb), box, f"{label} {view}: figure"),
              _tile(ov, box, f"cut (low: {', '.join(low) or 'none'})" + (f", hair left out of the fit: {out} px" if out else "")),
              _tile(_draw_landmarks(ov, lm), box, "neck blue, crotch/spine red, ankle green, armpit pink, shoulder orange, hip cyan"),
-             _tile(_rebuilt(c), box, f"rebuilt (red = lost {pc.rebuilt_error(c):.3f})")]
-    scores = {"scores": c.scores, "low": low, "rebuilt_error": round(pc.rebuilt_error(c), 4), "landmarks": lm,
+             _tile(_rebuilt(c), box, f"rebuilt (red = lost {pc.rebuilt_error(c):.3f})"
+                   + (f", border off joint: {worst} {miss[worst]:.0f} px" if worst else ""))]
+    scores = {"scores": c.scores, "low": low, "rebuilt_error": round(pc.rebuilt_error(c), 4), "joint_miss": jm,
+              "landmarks": lm,
               "figure_check": {k: v for k, v in c.extras.items() if k != "blobs"},
               "seconds": round(secs, 1),
               "fits": {n: {"s_len": round(f.s_len, 2), "s_wid": round(f.s_wid, 2)} for n, f in c.fits.items()}}
