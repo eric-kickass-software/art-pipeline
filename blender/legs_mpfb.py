@@ -4,7 +4,8 @@
 
 jobs.json: {"out": dir, "res": 1024, "ortho": 1.25, "jobs": [{"name", "macros": {gender, muscle, weight, ...},
 "targets": {target name: weight} (data/targets/legs, feet), "foot": uniform foot scale, "az", "el",
-"ankle_dx": {"L": r, "R": r}}]}. Per job, per leg L / R (the body's own left / right):
+"ankle_dx": {"L": r, "R": r}, "angles": {"L": deg, "R": deg} (optional: fixed turn-out angles, no bisection; how
+the back view reuses the front's stance)}]}. Per job, per leg L / R (the body's own left / right):
 
   <name>.<leg>_n.png   normals in camera space (RGBA, x right, y up, z to the viewer; alpha = the leg)
   <name>.<leg>_z.png   view depth, 16 bit, (z - (DIST - 1)) / 2
@@ -197,9 +198,10 @@ def main():
                 "el": job["el"], "macros": job.get("macros", {}), "targets": job.get("targets", {}), "foot": fs,
                 "legs": {}}
         for side in "LR":
+            fixed = job.get("angles", {}).get(side)
             want = float(job.get("ankle_dx", {}).get(side, 0.0))
-            lo, hi = -20.0, 40.0
-            for _ in range(22):                        # bisection: turned out further = the ankle further out on screen
+            lo, hi = (-20.0, 40.0) if fixed is None else (float(fixed), float(fixed))
+            for _ in range(22 if fixed is None else 0):   # bisection: turned out further = the ankle further out on screen
                 mid = (lo + hi) / 2
                 pose_leg(rig, side, mid, fs)
                 p = leg_points(rig, side); h, a = proj(p["hip"]), proj(p["ankle"])
