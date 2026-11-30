@@ -14,6 +14,15 @@ Pass 2 (MakeHuman hands from blender/assets/hands_mpfb.blend, made once by blend
 writes variants.png, extremes.png and sheet_<build>_<view>.png to <data>/work/review/2026-11-30-a11-hands-mpfb/
 (mpfb_meta, choose_variant: the per-build girth as a choice of variant, run_build_mpfb, extremes_mpfb, variants_sheet).
 
+Pass 3 (grip types from reference + hand details; blender/hand_mpfb_export.py --poses-only solves the grips):
+
+    python -m hdart.tools.character.hand_proto --model grips [--stages grips builds] [--builds ...] [--no-flux]
+
+writes grips.png (grips_sheet), sheet_<build>_<view>.png + extremes.png + details.png (run_build_grips,
+extremes_grips, details_sheet; the FLUX pass flux_pass on the front view of BUILDS) to
+<data>/work/review/2026-11-30-a11-hands-grips/. Details: _details (nails, creases, knuckles from the d / k passes),
+_wrist_blend (the stub in the forearm's colours); NEAR_ROLL / FAR_ROLL: the forearm roll per camera and hand.
+
 Code map: candidate / load (the cut candidate), measure (wrist width, hand length, skin + line colours, line width),
 render_passes (Blender), fit (the 2D map render px -> paint px), toon (passes -> RGBA layers on the canvas),
 swap / walk_frame (puppet composites), flux_route (route B), sheets (the review images), main.
@@ -167,8 +176,12 @@ def passes(raw, name):
         z = z / (65535.0 if z.max() > 255 else 255.0)
         return n[..., 3] > 0.5, n[..., :3] * 2 - 1, info["z_lo"] + z * info["z_span"]
     out = dict(info=info, hand=nz("hand"))
-    if info["pose"] == "grip":
+    if info["pose"] == "grip" or info["pose"].startswith("grip_"):
         out["cyl"] = nz("cyl")
+    for tag in ("d", "k"):                      # pass 3 detail passes (hand_model.py detail_attrs)
+        p = raw / f"{name}.hand_{tag}.png"
+        if p.exists():
+            out[tag] = np.asarray(Image.open(p).convert("RGB")).astype(np.float32) / 255
     return out
 
 
@@ -234,7 +247,7 @@ def _sample(F, box, arr_list, res):
     return out
 
 
-def _shade(mask, N, Z, cols, lw_ss, inner_ss):
+def _shade(mask, N, Z, cols, lw_ss, inner_ss, D=None, K=None):
     """Toon: 3 skin levels by N . LIGHT, a silhouette line inside the edge, thinner lines at depth steps and creases."""
     d = N @ (LIGHT / np.linalg.norm(LIGHT))
     img = np.zeros(mask.shape + (4,), np.float32)
@@ -257,11 +270,78 @@ def _shade(mask, N, Z, cols, lw_ss, inner_ss):
         nb = np.roll(N, k, ax); nm = np.roll(mask, k, ax)
         cr |= mask & nm & ((N * nb).sum(-1) < 0.35)
     inner = _dil(st | cr, inner_ss) & mask
+    if K is not None or D is not None:
+        _details(img, mask, d, cols, D, K, max(1.0, 0.55 * inner_ss))
     img[edge | inner, :3] = line
     return img
 
 
-def toon(B, view, arm, m, R, F, cols=None):
+CREASE_STEP = 0.2       # back-of-finger creases at the joint and +- this (in the d pass's phase: 0.5 +- radius / 2)
+
+
+def _crossings(phase, levels, k, valid):
+    """Pixels where `phase` crosses one of `levels` between neighbours k apart (both of them `valid`)."""
+    out = np.zeros(phase.shape, bool)
+    for lv in levels:
+        s = phase > lv
+        for ax in (0, 1):
+            vr = np.roll(valid, k, ax)
+            if ax == 0:
+                vr[:k] = False                  # no wrap-round across the image edge
+            else:
+                vr[:, :k] = False
+            out |= (s != np.roll(s, k, ax)) & valid & vr
+    return out
+
+
+def _details(img, mask, d, cols, D, K, dlw):
+    """Pass 3 hand details on a toon image (in place): knuckle bumps a tone lighter, fingernails a lighter tone with a
+    thin outline, short crease lines across the finger joints on the back (stronger where straight) and inside bent
+    ones; all thinner and softer than the figure's lines (a mix of the shadow and line colours)."""
+    lit, sh, hl, line = (np.array(cols[k], np.float32) for k in ("lit", "shadow", "hl", "line"))
+    crease = sh * 0.45 + line * 0.55
+    k = max(1, SS // 2)
+    if K is not None:
+        nail = (K[..., 0] > 0.5) & mask
+        bump = (K[..., 1] > 0.22) & mask & ~nail
+        img[bump & (d > 0.08), :3] = hl
+        img[bump & (d <= 0.08) & (d > -0.35), :3] = lit
+        nail_lit, nail_sh = hl * 0.6 + np.array([255, 238, 236], np.float32) * 0.4, lit * 0.7 + hl * 0.3
+        img[nail, :3] = np.where((d[nail] > 0.08)[:, None], nail_lit, nail_sh)
+        img[nail & ~_ero(nail, dlw), :3] = crease
+    if D is not None:
+        ph, wd, wp = D[..., 0], D[..., 1], D[..., 2]
+        dor = _crossings(ph, (0.5 - CREASE_STEP, 0.5, 0.5 + CREASE_STEP), k, (wd > 0.2) & mask)
+        pal = _crossings(ph, (0.5,), k, (wp > 0.3) & mask)
+        for m_, w in ((dor, wd), (pal, wp)):
+            m_ = _dil(m_, max(0.0, dlw - 1)) & mask
+            a = np.clip(w * 1.4, 0, 1)[m_][:, None]
+            img[m_, :3] = img[m_, :3] * (1 - a) + crease * a
+
+
+WRIST_SPAN = 0.35       # the wrist blend runs from the wrist to this x the wrist width up the hand
+
+
+def _wrist_blend(img, H, fore, gx, gy, along, F, m, cols):
+    """Close the wrist: the stub and the hand's first WRIST_SPAN wrist widths take on the forearm part's own colours
+    (sampled just inside its end, at the same offset across), fading out up the hand; outline pixels are kept, so the
+    forearm's outline runs on into the hand's. In place on the SS-grid RGBA float image."""
+    if fore is None:
+        return
+    w = m["wrist"]
+    wgt = np.clip(1.0 - along / (WRIST_SPAN * w), 0.0, 1.0)
+    back = along + 0.12 * w
+    sx = np.clip(np.round(gx - back * F["t"][0]).astype(int), 0, fore.shape[1] - 1)
+    sy = np.clip(np.round(gy - back * F["t"][1]).astype(int), 0, fore.shape[0] - 1)
+    fc = fore[sy, sx].astype(np.float32)
+    ok = fc[..., 3] > 128
+    line = np.array(cols["line"], np.float32)
+    isline = np.abs(img[..., :3] - line).sum(-1) < 24
+    a = (wgt * (ok & H & ~isline))[..., None]
+    img[..., :3] = img[..., :3] * (1 - a) + fc[..., :3] * a
+
+
+def toon(B, view, arm, m, R, F, cols=None, details=True, wrist_blend=False):
     """One hand's layers on the paint canvas (RGBA uint8 each): hand (whole), and for a grip: under, weapon, fingers
     (draw under < weapon < fingers; fingers = the hand minus where it is behind the weapon)."""
     cols = cols or m
@@ -279,7 +359,12 @@ def toon(B, view, arm, m, R, F, cols=None):
     gx, gy = np.meshgrid(x0 + (np.arange((x1 - x0) * SS) + 0.5) / SS, y0 + (np.arange((y1 - y0) * SS) + 0.5) / SS)
     along = (gx - F["end"][0]) * F["t"][0] + (gy - F["end"][1]) * F["t"][1]
     H = H & (along > -0.6 * m["wrist"])
-    layers = {"hand": _shade(H, NH, ZH, cols, lw_ss, in_ss)}
+    D = K = None
+    if details and "d" in R:
+        D, K = _sample(F, box, [R["d"], R["k"]], res)
+    layers = {"hand": _shade(H, NH, ZH, cols, lw_ss, in_ss, D=D, K=K)}
+    if wrist_blend:
+        _wrist_blend(layers["hand"], H, B["parts"][view].get(f"{arm}.lower"), gx, gy, along, F, m, cols)
     if "cyl" in R:
         C, NC, ZC = _sample(F, box, list(R["cyl"]), res)
         layers["weapon"] = _shade(C, NC, ZC, dict(WEAPON, line=cols["line"]), lw_ss, in_ss)
@@ -387,8 +472,9 @@ def _figbox(rgba, pad=20):
 
 
 # ----------------------------------------------------------------------------- main
-def route_a(B, v, raw):
-    """Route A for one view from the passes in `raw`: both hands measured, fitted, toon-shaded and swapped in."""
+def route_a(B, v, raw, **tk):
+    """Route A for one view from the passes in `raw`: both hands measured, fitted, toon-shaded and swapped in.
+    tk: toon() options (details, wrist_blend)."""
     ms = {arm: measure(B, v, arm) for arm in ("armA", "armB")}
     near = {"armB": "near", "armA": "far"}
     hands, held, alpha, centres, nums = {p: {} for p in POSES}, {}, {}, {}, {}
@@ -398,7 +484,7 @@ def route_a(B, v, raw):
         centres[near[arm]] = np.array(m["end"]) + np.array(m["t"]) * m["own_l"] * 0.45
         for p in POSES:
             R = Rr if p == "relaxed" else passes(raw, f"{v}_{p}_{m['side']}")
-            L = toon(B, v, arm, m, R, F)
+            L = toon(B, v, arm, m, R, F, **tk)
             hands[p][f"{arm}.hand"] = L["held"] if p == "grip" else L["hand"]
             alpha[(p, near[arm])] = L["hand"][..., 3]
             if p == "grip":
@@ -615,9 +701,10 @@ def extremes_mpfb(exts, out, half=75, z=2.4):
     imageops.save(_grid(cols, len(cols), pad=16), out / "extremes.png")
 
 
-def _toon_raw(R, cols, lw=3):
+def _toon_raw(R, cols, lw=3, details=True):
     """A render toon-shaded in render space (hand and handle by depth), on a light ground."""
-    H = _shade(R["hand"][0], R["hand"][1], R["hand"][2], cols, lw, 1.5)
+    H = _shade(R["hand"][0], R["hand"][1], R["hand"][2], cols, lw, 1.5,
+               D=R.get("d") if details else None, K=R.get("k") if details else None)
     if "cyl" in R:
         C = _shade(R["cyl"][0], R["cyl"][1], R["cyl"][2], dict(WEAPON, line=cols["line"]), lw, 1.5)
         front = R["cyl"][0] & (~R["hand"][0] | (R["cyl"][2] < R["hand"][2]))
@@ -673,17 +760,258 @@ def main_mpfb(a):
     (out / "numbers.json").write_text(json.dumps(allnums, indent=1))
 
 
+# ----------------------------------------------------------------------------- pass 3: grip types and details
+OUT_GRIPS = "work/review/2026-11-30-a11-hands-grips"
+GRIP_TYPES = ("grip_hammer", "grip_saber", "grip_staff", "grip_two_hand", "grip_shield")
+NEAR_SIDE = {"front": "L", "back": "R"}         # the hand nearer the camera (front: from the figure's left)
+# the forearm roll (deg, about its own axis) per camera and hand, chosen from renders at -80..80 so the grip reads as
+# held: front near +30 (thumb and wrapped fingers both visible), front far +70 (else the camera sees the palm with the
+# handle across it), back: as solved
+NEAR_ROLL = {"front": 30.0, "back": 0.0}
+FAR_ROLL = {"front": 70.0, "back": 0.0}
+SHEET_GRIP = "grip_hammer"                      # the grip the build sheets show
+
+
+def grip_jobs(variants, types, res=384, extra=None):
+    """Raw renders for the grips sheet: per variant x type x camera, near and far hand (+ pass 2's grip and a relaxed
+    hand for comparison)."""
+    jobs = []
+    for var in variants:
+        for v in CAMS:
+            for hand in ("near", "far"):
+                s = NEAR_SIDE[v] if hand == "near" else ("R" if NEAR_SIDE[v] == "L" else "L")
+                for p in list(types) + ["grip"]:
+                    j = dict(name=f"{var}_{p}_{v}_{hand}", pose=p, side=s, az=CAMS[v][0], el=CAMS[v][1], variant=var,
+                             handle="solved")
+                    pitch = mpfb_grip_def(p).get("pitch", 0) if p.startswith("grip_") else 0
+                    if pitch:
+                        j["pitch"] = pitch
+                    j["roll"] = (NEAR_ROLL if hand == "near" else FAR_ROLL)[v] if p.startswith("grip_") and not pitch else 0.0
+                    jobs.append(j)
+    return jobs + (extra or [])
+
+
+_META = {}
+
+
+def mpfb_grip_def(p):
+    if "m" not in _META:
+        _META["m"] = mpfb_meta()
+    return _META["m"].get("grips", {}).get(p, {})
+
+
+def grips_sheet(meta, raw, out, variants=("male.average", "male.chunky"), types=GRIP_TYPES, res=384, force=False):
+    """grips.png: rows = variant x camera x hand, columns = pass 2's grip (before) then each grip type."""
+    jobs = grip_jobs(variants, types, res)
+    secs = render_passes(raw, res=res, ortho=1.9, jobs=jobs, model="mpfb", force=force)
+    cols = ["grip"] + list(types)
+    cells = []
+    for var in variants:
+        for v in CAMS:
+            for hand in ("near", "far"):
+                for p in cols:
+                    R = passes(raw, f"{var}_{p}_{v}_{hand}")
+                    im = _toon_raw(R, VAR_COLS, details=p != "grip")
+                    lab = "pass 2 grip (before)" if p == "grip" else p.replace("grip_", "")
+                    cells.append(_label(im, f"{var} {v} {hand}\n{lab}"))
+    sheet = _grid(cells, len(cols))
+    head = Image.new("RGB", (sheet.width, 40), (250, 250, 250))
+    _label(head, "Pass 3 grips (A11.16): grip types solved per MakeHuman variant from reference (grip_notes.md); the "
+                 "puppet's two cameras, near and far hand; first column = pass 2's grip. Stand-in weapons. "
+                 f"Blender {secs:.0f} s for {len(jobs)} renders.", (8, 4))
+    full = Image.new("RGB", (sheet.width, sheet.height + 40), (250, 250, 250))
+    full.paste(head, (0, 0)); full.paste(sheet, (0, 40))
+    imageops.save(full, out / "grips.png")
+    return dict(blender_s=round(secs, 1), renders=len(jobs))
+
+
+def grip_build_jobs(grip=SHEET_GRIP):
+    """The build sheets' renders: relaxed and the grip type per camera and side, named like pass 1 / 2 (so route_a
+    reads them); the grip's forearm roll per near / far hand."""
+    jobs = []
+    for v in CAMS:
+        for s in "LR":
+            near = s == NEAR_SIDE[v]
+            jobs.append(dict(name=f"{v}_relaxed_{s}", pose="relaxed", side=s, az=CAMS[v][0], el=CAMS[v][1]))
+            jobs.append(dict(name=f"{v}_grip_{s}", pose=grip, side=s, az=CAMS[v][0], el=CAMS[v][1],
+                             roll=(NEAR_ROLL if near else FAR_ROLL)[v]))
+    return jobs
+
+
+def build_grips_passes(B, raw, meta, force=False):
+    """Pass 2 (as it was: no details) and pass 3 renders for a build, the variant chosen as in pass 2. Returns
+    (variant, numbers, {v: route A pass 2}, {v: route A pass 3})."""
+    ref = f"{sex_of(B['build'])}.average"
+    render_passes(raw / "p2" / ref, model="mpfb", variant=ref, handle=GRIP_MODE, details=False)
+    rr = _ratio({v: route_a(B, v, raw / "p2" / ref) for v in CAMS})
+    var, left = choose_variant(meta, B["build"], rr)
+    render_passes(raw / "p2" / var, model="mpfb", variant=var, handle=GRIP_MODE, details=False)
+    secs = render_passes(raw / "p3" / var, jobs=grip_build_jobs(), model="mpfb", variant=var, force=force)
+    p2 = {v: route_a(B, v, raw / "p2" / var, details=False) for v in CAMS}
+    p3 = {v: route_a(B, v, raw / "p3" / var, details=True, wrist_blend=True) for v in CAMS}
+    return var, dict(ref=ref, ratio_at_ref=round(rr, 3), variant=var, stretch_left=round(left, 3),
+                     grip=SHEET_GRIP, rolls=dict(near=NEAR_ROLL, far=FAR_ROLL), blender_s=round(secs, 1)), p2, p3
+
+
+def run_build_grips(B, raw, out, meta, half=75, z=2.4, flux=False, force=False):
+    """One build's sheets (per view): own | pass 2 | pass 3 (+ the FLUX pass on the front view when flux), relaxed
+    and grip, far over near; then whole figures: rest and a walk frame with both hands swapped."""
+    var, nums, p2, p3 = build_grips_passes(B, raw, meta, force)
+    flux = {"front": flux_pass(B, p3, out)} if flux else None
+    ext = None
+    for v in CAMS:
+        comps, partsets, centres = p3[v]["comps"], p3[v]["partsets"], p3[v]["centres"]
+        fl = (flux or {}).get(v)
+        heads = ["own (figure)", "pass 2", f"pass 3: {var}, {SHEET_GRIP.replace('grip_', '')} grip + details"] + \
+            (["pass 3 + FLUX 0.45"] if fl else [])
+        cells = []
+        for p in POSES:
+            srcs = [B["figs"][v], p2[v]["comps"][p], comps[p]] + ([fl[p]] if fl else [])
+            for i, src in enumerate(srcs):
+                far, nr = _zoom(src, centres["far"], half, z), _zoom(src, centres["near"], half, z)
+                cell = Image.new("RGB", (far.width, far.height * 2 + 4), (255, 255, 255))
+                cell.paste(far, (0, 0)); cell.paste(nr, (0, far.height + 4))
+                cells.append(_label(cell, f"{p}: {heads[i]}\nfar (top) / near"))
+        top = _grid(cells, len(heads))
+        fb = _figbox(B["figs"][v])
+        whole = [(B["figs"][v], "figure (own hands)"), (comps["relaxed"], "pass 3 relaxed, rest"),
+                 (comps["grip"], "pass 3 grip, rest"), (walk_frame(B, v, B["parts"][v]), "own, walk frame"),
+                 (walk_frame(B, v, partsets["relaxed"]), "pass 3 relaxed, walk"),
+                 (walk_frame(B, v, partsets["grip"]), "pass 3 grip, walk")]
+        wc = []
+        for im, lab in whole:
+            imr = im if isinstance(im, Image.Image) else Image.fromarray(im)
+            if imr.width != rig.N:
+                imr = imr.resize((rig.N, rig.N), Image.LANCZOS)
+            c = _on(imr).crop(fb); c = c.resize((300, int(300 * c.height / c.width)), Image.LANCZOS)
+            wc.append(_label(c, lab))
+        bottom = _grid(wc, len(wc))
+        sheet = Image.new("RGB", (max(top.width, bottom.width), top.height + bottom.height + 30), (250, 250, 250))
+        sheet.paste(top, (0, 0)); sheet.paste(bottom, (0, top.height + 30))
+        n, f_ = p3[v]["nums"]["armB"], p3[v]["nums"]["armA"]
+        _label(sheet, f"{B['build']} {v} ({B['d'].name}) | {var} | near: wrist {n['wrist']} px, hand {n['own_l']} px, "
+                      f"line {n['lw']} px | far: wrist {f_['wrist']} px | grip {SHEET_GRIP}, forearm roll near "
+                      f"{NEAR_ROLL[v]:.0f} / far {FAR_ROLL[v]:.0f} deg", (8, top.height + 8))
+        imageops.save(sheet, out / f"sheet_{B['build']}_{v}.png")
+        nums[v] = {arm: p3[v]["nums"][arm] for arm in ("armA", "armB")}
+        if v == "front":
+            ext = dict(own=B["figs"][v], p2=p2[v]["comps"], p3=comps, fl=fl, c=centres["near"], var=var,
+                       n=p3[v]["nums"]["armB"])
+    return nums, ext, dict(B=B, p2=p2, p3=p3, flux=flux, raw=raw / "p3" / var)
+
+
+def extremes_grips(exts, out, half=75, z=2.4):
+    cols = []
+    for build, e in exts.items():
+        cells = []
+        for p in POSES:
+            srcs = [("own", e["own"]), ("pass 2", e["p2"][p]), (f"pass 3 {e['var']}", e["p3"][p])] + \
+                ([("pass 3 + FLUX", e["fl"][p])] if e.get("fl") else [])
+            for lab, src in srcs:
+                cells.append(_label(_zoom(src, e["c"], half, z), f"{build} {p}: {lab}"))
+        gr = _grid(cells, len(cells) // 2)
+        txt = Image.new("RGB", (gr.width, 30), (250, 250, 250))
+        n = e["n"]
+        _label(txt, f"{build}, near hand (front): wrist {n['wrist']} px, hand {n['own_l']} px, line {n['lw']} px; "
+                    f"grip = {SHEET_GRIP}", (8, 4))
+        col = Image.new("RGB", (gr.width, gr.height + txt.height), (250, 250, 250))
+        col.paste(gr, (0, 0)); col.paste(txt, (0, gr.height)); cols.append(col)
+    imageops.save(_grid(cols, len(cols), pad=16), out / "extremes.png")
+
+
+GAME_SCALE = 0.23       # a 110 px puppet hand -> about 25 px in game
+
+
+def details_sheet(runs, out, half=60, z=3.0):
+    """details.png: per build (front, near hand) relaxed and grip, enlarged: pass 2 toon | pass 3 grip, no details |
+    pass 3 with nails, creases, knuckles and the wrist blend | + FLUX; then the same at game size (1x and 4x
+    nearest neighbour)."""
+    rows = []
+    for build, r in runs.items():
+        v = "front"
+        c = r["p3"][v]["centres"]["near"]
+        B = r["B"]
+        plain = route_a(B, v, r["raw"], details=False, wrist_blend=False)["comps"]
+        for p in POSES:
+            srcs = [("pass 2 toon", r["p2"][v]["comps"][p]), ("pass 3, no details", plain[p]),
+                    ("pass 3 + nails, creases, wrist", r["p3"][v]["comps"][p])]
+            if r.get("flux"):
+                srcs.append(("pass 3 + FLUX 0.45", r["flux"][v][p]))
+            big = [_label(_zoom(s, c, half, z), f"{build} {p}: {lab}") for lab, s in srcs]
+            small = []
+            for lab, s in srcs:
+                im = _on(np.asarray(s) if not isinstance(s, Image.Image) else np.asarray(s))
+                g = im.resize((int(im.width * GAME_SCALE), int(im.height * GAME_SCALE)), Image.LANCZOS)
+                cg = c * GAME_SCALE
+                hb = int(half * GAME_SCALE * 1.6)
+                crop = g.crop((int(cg[0]) - hb, int(cg[1]) - hb, int(cg[0]) + hb, int(cg[1]) + hb))
+                tile = Image.new("RGB", big[0].size, (250, 250, 250))
+                tile.paste(crop, (6, 30))
+                tile.paste(crop.resize((crop.width * 4, crop.height * 4), Image.NEAREST), (crop.width + 16, 30))
+                small.append(_label(tile, f"game size (x{GAME_SCALE}): 1x | 4x nearest"))
+            rows.append(_grid(big, len(big)))
+            rows.append(_grid(small, len(small)))
+    w = max(r_.width for r_ in rows)
+    sheet = Image.new("RGB", (w, sum(r_.height for r_ in rows)), (250, 250, 250))
+    y = 0
+    for r_ in rows:
+        sheet.paste(r_, (0, y)); y += r_.height
+    imageops.save(sheet, out / "details.png")
+
+
+def flux_pass(B, p3, out, denoise=0.45, view="front"):
+    """Route B on the pass 3 hands (one FLUX image per build and view: relaxed / grip x far / near tiled)."""
+    RA = p3[view]
+    cache = out / "raw" / f"{B['build']}_{view}_flux3_{denoise:.2f}.png"
+    res, raw_out, init, mk = flux_route(B, view, RA["comps"], RA["alpha"], RA["centres"], denoise, cache=cache)
+    raw_out.save(cache)
+    init.save(out / "raw" / f"{B['build']}_{view}_flux3_init.png"); mk.save(out / "raw" / f"{B['build']}_{view}_flux3_mask.png")
+    return res
+
+
+def main_grips(a):
+    out = Path(a.out) if a.out else config.data_dir() / OUT_GRIPS
+    raw = out / "raw" / "passes"
+    raw.mkdir(parents=True, exist_ok=True)
+    meta = mpfb_meta()
+    nums = {}
+    stages = a.stages or ["grips", "details", "builds"]
+    if "grips" in stages:
+        nums["grips"] = grips_sheet(meta, raw / "grips", out, variants=a.variants or ("male.average", "male.chunky"),
+                                    res=a.res, force=a.rerender)
+    if "builds" in stages:
+        exts, runs = {}, {}
+        (out / "raw").mkdir(parents=True, exist_ok=True)
+        for b in a.builds:
+            B = load(b)
+            n, ext, run = run_build_grips(B, raw / b, out, meta, flux=not a.no_flux and b in BUILDS, force=a.rerender)
+            nums[b] = dict(candidate=B["d"].name, flux=run["flux"] is not None, **n); exts[b] = ext; runs[b] = run
+            print(f"[hands] {b} done", flush=True)
+        extremes_grips({b: e for b, e in exts.items() if b in BUILDS}, out)
+        details_sheet({b: r for b, r in runs.items() if b in BUILDS}, out)
+    p = out / "numbers.json"
+    old = json.loads(p.read_text()) if p.exists() else {}
+    old.update(nums)
+    p.write_text(json.dumps(old, indent=1))
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser()
     ap.add_argument("--builds", nargs="*", default=list(BUILDS))
     ap.add_argument("--no-flux", action="store_true")
     ap.add_argument("--out", default=None)
     ap.add_argument("--rerender", action="store_true")
-    ap.add_argument("--model", choices=("capsule", "mpfb"), default="capsule",
-                    help="mpfb: pass 2, the MakeHuman hands from blender/assets/hands_mpfb.blend (route A only)")
+    ap.add_argument("--model", choices=("capsule", "mpfb", "grips"), default="capsule",
+                    help="mpfb: pass 2, the MakeHuman hands from blender/assets/hands_mpfb.blend (route A only); "
+                         "grips: pass 3, grip types + hand details (grips.png, details.png, extremes.png, sheets)")
+    ap.add_argument("--stages", nargs="*", default=None, help="grips: any of grips details builds (default all)")
+    ap.add_argument("--variants", nargs="*", default=None, help="grips: the variants on grips.png")
+    ap.add_argument("--res", type=int, default=384)
     a = ap.parse_args(argv)
     if a.model == "mpfb":
         return main_mpfb(a)
+    if a.model == "grips":
+        return main_grips(a)
     out = Path(a.out) if a.out else config.data_dir() / OUT_DEFAULT
     (out / "raw").mkdir(parents=True, exist_ok=True)
     secs = render_passes(out / "raw" / "passes" / "g1.00", force=a.rerender)

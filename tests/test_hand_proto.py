@@ -39,3 +39,37 @@ def test_choose_variant_by_wrist_width():
     name, left = hp.choose_variant(meta, "dwarf.male", 1.0)
     assert name == "male.average" and abs(left - 1.0) < 1e-9
     assert hp.sex_of("elf.female") == "female" and hp.sex_of("halforc.male") == "male"
+
+
+def test_crease_crossings_need_weight_on_both_sides():
+    ph = np.tile(np.linspace(0.0, 1.0, 21), (5, 1))         # phase rising left to right
+    valid = np.ones_like(ph, bool)
+    c = hp._crossings(ph, (0.5,), 1, valid)
+    assert c.any() and set(np.nonzero(c.any(0))[0]) <= {10, 11}
+    valid[:, 9:] = False                                     # no weight where the level is crossed: no line
+    assert not hp._crossings(ph, (0.5,), 1, valid).any()
+
+
+def test_wrist_blend_takes_forearm_colour_and_keeps_lines():
+    n = 40
+    gy, gx = np.mgrid[0:n, 0:n].astype(float)
+    F = dict(t=np.array([0.0, 1.0]))                         # the hand runs down the image from y = 10
+    along = gy - 10.0
+    img = np.zeros((n, n, 4), np.float32); img[..., :3] = 200; img[..., 3] = 255
+    img[:, 0, :3] = (10, 10, 10)                             # an outline column
+    fore = np.zeros((n, n, 4), np.uint8); fore[..., :3] = (50, 90, 40); fore[..., 3] = 255
+    H = np.ones((n, n), bool)
+    hp._wrist_blend(img, H, fore, gx, gy, along, F, dict(wrist=20.0), dict(line=(10, 10, 10)))
+    assert np.allclose(img[5, 5, :3], (50, 90, 40))          # the stub: the forearm's colour
+    assert np.allclose(img[30, 5, :3], 200)                  # well up the hand: untouched
+    assert np.allclose(img[5, 0, :3], 10)                    # the outline is kept
+
+
+def test_grip_build_jobs_name_like_route_a_and_roll_per_hand():
+    jobs = {j["name"]: j for j in hp.grip_build_jobs("grip_hammer")}
+    for v in hp.CAMS:
+        for s in "LR":
+            assert f"{v}_relaxed_{s}" in jobs and jobs[f"{v}_grip_{s}"]["pose"] == "grip_hammer"
+    near = hp.NEAR_SIDE["front"]; far = "R" if near == "L" else "L"
+    assert jobs[f"front_grip_{near}"]["roll"] == hp.NEAR_ROLL["front"]
+    assert jobs[f"front_grip_{far}"]["roll"] == hp.FAR_ROLL["front"]

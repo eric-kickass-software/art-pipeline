@@ -11,6 +11,11 @@ jobs.json: {"out": dir, "res": 768, "ortho": 1.6, "voxel": 0.007, "girth": 1.0,
             "jobs": [{"name", "pose": "relaxed"|"grip"|"fist"|"rest" (fist / rest: mpfb only), "side": "L"|"R",
                       "az": deg, "el": deg, "variant": optional per job (mpfb)}, ...]}
 
+Pass 3 (mpfb): "pose" may be a grip type of the json's "grips" ("grip_hammer", ...; per job "r": the radius key,
+"weapon": the stand-in, "single": no second hand on grip_two_hand), with "roll" (forearm about its own axis) and
+"pitch" (forearm raised forward) in degrees per job; the stand-in weapon (weapon_prims) is the "cyl" pass. "details":
+true (default) also writes <name>.hand_d.png / .hand_k.png (detail_attrs: crease phase / weights, nails, knuckles).
+
 model "mpfb": a MakeHuman hand (blender/hand_mpfb_export.py made the .blend; MPFB itself is not needed here), posed by
 the bone rotations in the json (the same values for every variant), subdivided once; the grip handle is the json's
 (radius / axis shared, placed against each variant's palm). Same passes and the same json of projected points.
@@ -304,6 +309,198 @@ def mpfb_pose(rig, Q):
     bpy.context.view_layer.update()
 
 
+# ---------------------------------------------------------------------------- pass 3: weapons and details
+def _frame(ax):
+    """An orthonormal frame round the handle axis: (a, e1, e2), e1 the palm normal (+v) made perpendicular to a."""
+    a = Vector(ax).normalized()
+    e1 = Vector((0, 1, 0)); e1 = (e1 - a * e1.dot(a)).normalized()
+    return a, e1, a.cross(e1)
+
+
+def weapon_prims(kind, H):
+    """The stand-in weapon round the handle H (model space) as primitives: ("cyl", centre, axis, r, length) and
+    ("box", centre, (a, e1, e2), (size along a, e1, e2)). e1: away from the palm, e2: the striking direction."""
+    c, r = Vector(H["c"]), H["r"]
+    a, e1, e2 = _frame(H["axis"])
+    P = []
+    if kind == "hammer":
+        P += [("cyl", c + a * 0.27, a, r, 1.66), ("box", c + a * 1.12, (a, e1, e2), (0.2, 0.2, 0.62))]
+    elif kind in ("sword", "longsword"):
+        g0 = 0.42 if kind == "sword" else 0.42 + 1.0 * H.get("hand_w", 0.45)
+        p0 = -0.3
+        t = Matrix.Rotation(math.radians(9), 3, a)        # off square: flat faces shade evenly
+        f1, f2 = t @ e1, t @ e2
+        P += [("cyl", c + a * (p0 + g0) / 2, a, r, g0 - p0), ("cyl", c + a * (p0 - 0.04), a, r * 1.5, 0.1),
+              ("box", c + a * (g0 + 0.03), (a, f1, f2), (0.06, 0.09, 0.62)),
+              ("box", c + a * (g0 + 0.06 + 0.7), (a, f1, f2), (1.4, 0.035, 0.17))]
+    elif kind == "staff":
+        P += [("cyl", c, a, r, 3.0)]
+    elif kind == "shield":
+        t = Matrix.Rotation(math.radians(9), 3, a)        # the board a little off square (flat faces shade evenly)
+        P += [("cyl", c, a, r, 0.7),
+              ("box", c + e1 * (r + 0.24), (a, t @ e1, t @ e2), (1.3, 0.05, 1.3))]   # the board in front of the fist
+    else:
+        P += [("cyl", c, a, r, H.get("length", 1.7))]
+    return P
+
+
+def build_prims(P):
+    bm = bmesh.new()
+    for p in P:
+        if p[0] == "cyl":
+            _, c, a, r, L = p
+            q = Vector(a).to_track_quat("Z", "Y")
+            bmesh.ops.create_cone(bm, cap_ends=True, segments=48, radius1=r, radius2=r, depth=L,
+                                  matrix=Matrix.Translation(c) @ q.to_matrix().to_4x4())
+        else:
+            _, c, (a, e1, e2), (sa, s1, s2) = p
+            R = Matrix((a, e1, e2)).transposed().to_4x4()
+            bmesh.ops.create_cube(bm, size=1.0, matrix=Matrix.Translation(c) @ R @ Matrix.Diagonal((sa, s1, s2, 1)))
+    me = bpy.data.meshes.new("cyl")
+    bm.to_mesh(me)
+    bm.free()
+    for p in me.polygons:
+        p.use_smooth = p.area < 0.02
+    ob = bpy.data.objects.new("cyl", me)
+    bpy.context.scene.collection.objects.link(ob)
+    return ob
+
+
+def roll_pitch(job):
+    """Model -> model: the forearm rolled about its own axis (w) by job["roll"] and raised forward by job["pitch"]
+    (about v, through the wrist: w -> u), degrees."""
+    R = Matrix.Rotation(math.radians(job.get("roll", 0.0)), 4, "Z")
+    P = Matrix.Rotation(-math.radians(job.get("pitch", 0.0)), 4, "Y")
+    return P @ R
+
+
+def pair_matrix(H, spacing, roll):
+    """Model -> model for the second hand of a two-hand grip: hand A mirrored through the plane holding the handle axis
+    (palms facing each other across the handle, both thumbs toward the blade, both forearms from the same side),
+    moved along the handle toward the pommel by `spacing` and rolled about it by `roll` degrees."""
+    c = Vector(H["c"]); a, e1, _ = _frame(H["axis"])
+    n = e1
+    Refl = Matrix.Identity(4)
+    for i in range(3):
+        for j in range(3):
+            Refl[i][j] -= 2 * n[i] * n[j]
+    Rot = Matrix.Rotation(math.radians(roll), 4, a)
+    return Matrix.Translation(c - a * spacing) @ Rot @ Refl @ Matrix.Translation(-c)
+
+
+# details as colour attributes, rendered as two extra passes:
+#   <name>.hand_d.png  R: position across a finger joint (0.5 = the joint, +-1 finger radius -> 0 / 1)
+#                      G: back-of-finger crease weight (stronger where the joint is straight)
+#                      B: palm-side crease weight (stronger where it is bent)
+#   <name>.hand_k.png  R: fingernail, G: knuckle bump (the knuckle heads on the back of a bent hand)
+JOINTS = (("_01", "head", "mcp"), ("_01", "tail", "pip"), ("_02", "tail", "dip"))
+
+
+def _qangle(q):
+    return math.degrees(2 * math.acos(max(-1.0, min(1.0, abs(q[0])))))
+
+
+def detail_attrs(ob, rig, Q):
+    """Per vertex (rest mesh, stored hand space) the detail values for pose Q, as colour attributes "d" and "k"."""
+    me = ob.data
+    B = rig.data.bones
+    gi = {g.name: g.index for g in ob.vertex_groups}
+    rad = {}
+    for b in B:
+        if b.name in ("hand_r", "lowerarm_r"):
+            continue
+        g = gi.get(b.name)
+        h, t = b.head_local, b.tail_local
+        d = (t - h).normalized()
+        ds = sorted(((v.co - h) - d * (v.co - h).dot(d)).length for v in me.vertices
+                    for gg in v.groups if gg.group == g and gg.weight > 0.6)
+        rad[b.name] = ds[int(len(ds) * 0.6)] if ds else 0.04
+    D = [[0.5, 0.0, 0.0, 1.0] for _ in me.vertices]
+    K = [[0.0, 0.0, 0.0, 1.0] for _ in me.vertices]
+    for f in ("thumb", "index", "middle", "ring", "pinky"):
+        palm_dir = Vector((0.7, 1.0, 0.0)).normalized() if f == "thumb" else Vector((0, 1, 0))
+        names = [f"{f}_0{i}_r" for i in (1, 2, 3)]
+        gids = {gi[n] for n in names if n in gi}
+        bends = [_qangle(Q[n]) if n in Q else 0.0 for n in names]
+        for bi, (suf, end, kind) in enumerate(JOINTS):
+            if f == "thumb" and kind != "dip":
+                continue                        # the thumb's lower joints sit in the ball of the thumb
+            b = B[f"{f}{suf}_r"]
+            J = b.head_local if end == "head" else b.tail_local
+            d0 = (b.tail_local - b.head_local).normalized()
+            if end == "tail":
+                nb = B[f"{f}_0{int(suf[-1]) + 1}_r"]
+                d0 = (d0 + (nb.tail_local - nb.head_local).normalized()).normalized()
+                bend = bends[int(suf[-1])]
+            else:
+                bend = bends[0]
+            r = min(rad[b.name], 0.06)
+            dors = -(palm_dir - d0 * palm_dir.dot(d0)).normalized()
+            w_dor = max(0.25, min(1.0, 1.0 - bend / 70.0))
+            w_pal = max(0.0, min(1.0, (bend - 10.0) / 50.0))
+            w_kn = max(0.0, min(1.0, (bend - 20.0) / 50.0))
+            for i, v in enumerate(me.vertices):
+                if not any(gg.group in gids and gg.weight > 0.2 for gg in v.groups):
+                    continue
+                q = v.co - J
+                s = q.dot(d0) / r
+                if abs(s) > 1.2:
+                    continue
+                rho = q - d0 * q.dot(d0)
+                if rho.length < 1e-6:
+                    continue
+                hcos = rho.normalized().dot(dors)
+                if kind == "mcp":
+                    if hcos > 0.45 and abs(s) < 0.9:
+                        K[i][1] = max(K[i][1], w_kn * (1 - abs(s) / 0.9))
+                    continue
+                if hcos > 0.5 and abs(s) < (0.35 if f == "thumb" else 1.0):    # the thumb: one crease
+                    D[i][0] = 0.5 + 0.5 * s
+                    D[i][1] = max(D[i][1], w_dor * min(1.0, (hcos - 0.5) / 0.3))
+                    if kind == "pip":
+                        K[i][1] = max(K[i][1], w_kn * (1 - abs(s)) * 0.8)
+                elif hcos < -0.55 and abs(s) < 0.45:
+                    D[i][0] = 0.5 + 0.5 * s
+                    D[i][2] = max(D[i][2], w_pal * (1 - abs(s) / 0.45))
+        # the nail: the back of the last bone's outer half
+        b = B[names[2]]
+        h, t = b.head_local, b.tail_local
+        L = (t - h).length; d0 = (t - h) / L
+        dors = -(palm_dir - d0 * palm_dir.dot(d0)).normalized()
+        side = d0.cross(dors)
+        g3 = gi.get(names[2])
+        for i, v in enumerate(me.vertices):
+            if not any(gg.group == g3 and gg.weight > 0.5 for gg in v.groups):
+                continue
+            q = v.co - h
+            tt = q.dot(d0) / L
+            rho = q - d0 * q.dot(d0)
+            if rho.length < 1e-6:
+                continue
+            hcos = rho.normalized().dot(dors)
+            lat = abs(rho.dot(side)) / max(rad[names[2]], 1e-6)
+            if 0.48 < tt < 1.05 and hcos > 0.55 and lat < 0.62:
+                K[i][0] = 1.0
+    for name, vals in (("d", D), ("k", K)):
+        a = me.color_attributes.get(name) or me.color_attributes.new(name, "FLOAT_COLOR", "POINT")
+        for i, c in enumerate(vals):
+            a.data[i].color = c
+
+
+def mat_attr(name):
+    m = bpy.data.materials.new("attr_" + name)
+    m.use_nodes = True
+    nt = m.node_tree
+    nt.nodes.clear()
+    at = nt.nodes.new("ShaderNodeAttribute")
+    at.attribute_name = name
+    em = nt.nodes.new("ShaderNodeEmission")
+    out = nt.nodes.new("ShaderNodeOutputMaterial")
+    nt.links.new(at.outputs["Color"], em.inputs["Color"])
+    nt.links.new(em.outputs[0], out.inputs["Surface"])
+    return m
+
+
 def main():
     global VOXEL
     a = args()
@@ -327,31 +524,65 @@ def main():
     scene.camera = cam
     cam.data.type, cam.data.ortho_scale = "ORTHO", ortho
     cam.data.clip_start, cam.data.clip_end = 0.1, 40
-    hands, rigs = {}, {}
+    hands, rigs, twins = {}, {}, {}
     cyl = None if mpfb else build_cyl()
+    md, mk = mat_attr("d"), mat_attr("k")
     for job in cfg["jobs"]:
         M = side_matrix(job["side"])
+        held = job["pose"] == "grip" or job["pose"].startswith("grip_")
         if mpfb:
+            M = M @ roll_pitch(job)
             var = job.get("variant") or cfg.get("variant", meta["ref"])
             key = var
             if var not in hands:
                 hands[var], rigs[var] = mpfb_load(blend, var)
             mv = meta["variants"][var]
             hmode = job.get("handle") or cfg.get("handle", "fit")
-            Q = {} if job["pose"] == "rest" else meta["poses"][job["pose"]]
-            if hmode == "fit":                       # the radius the shared grip values close round on this hand
-                CYL.update(c=tuple(mv["handle_c_fit"]), r=mv["handle_r_fit"])
-            else:                                    # the shared radius, against this hand's palm
-                CYL.update(c=tuple(mv["handle_c"]), r=meta["handle"]["r"])
-                if hmode == "solved" and job["pose"] == "grip":
-                    Q = mv["grip_solved"]            # the grip solved on this hand (not the shared values)
+            pair = None
+            if job["pose"].startswith("grip_"):       # pass 3: a grip type, solved per variant and radius
+                G = meta["grips"][job["pose"]]
+                rec = G["variants"][var][job.get("r") or f"{G['r']:.3f}"]
+                Q = rec["Q"]
+                Hh = dict(rec["handle"], hand_w=mv["hand_width"])
+                CYL.update(c=tuple(Hh["c"]), axis=tuple(Hh["axis"]), r=Hh["r"], length=Hh["length"])
+                prims = weapon_prims(job.get("weapon") or G["weapon"], Hh)
+                if G.get("pair") and not job.get("single"):
+                    pair = pair_matrix(Hh, G["pair"]["spacing"] * mv["hand_width"], G["pair"]["roll"])
+            else:
+                Q = {} if job["pose"] == "rest" else meta["poses"][job["pose"]]
+                if hmode == "fit":                   # the radius the shared grip values close round on this hand
+                    CYL.update(c=tuple(mv["handle_c_fit"]), r=mv["handle_r_fit"])
+                else:                                # the shared radius, against this hand's palm
+                    CYL.update(c=tuple(mv["handle_c"]), r=meta["handle"]["r"])
+                    if hmode == "solved" and job["pose"] == "grip":
+                        Q = mv["grip_solved"]        # the grip solved on this hand (not the shared values)
+                CYL.update(axis=tuple(meta["handle"]["axis"]), length=meta["handle"]["length"])
+                prims = [("cyl", Vector(CYL["c"]), Vector(CYL["axis"]).normalized(), CYL["r"], CYL["length"])]
             mpfb_pose(rigs[var], Q)
+            if cfg.get("details", True):
+                detail_attrs(hands[var], rigs[var], Q)
             if cyl is not None:
                 bpy.data.objects.remove(cyl)
-            cyl = build_cyl()
+            cyl = build_prims(prims)
             for k, r in rigs.items():
                 r.matrix_world = M @ MPFB_FLIP
                 hands[k].hide_render = k != key
+            for k, (ob2, r2) in twins.items():
+                ob2.hide_render = True
+            if pair is not None:
+                if var not in twins:
+                    ob2, r2 = hands[var].copy(), rigs[var].copy()
+                    for o in (r2, ob2):
+                        bpy.context.scene.collection.objects.link(o)
+                    ob2.parent = r2
+                    for m_ in ob2.modifiers:
+                        if m_.type == "ARMATURE":
+                            m_.object = r2
+                    twins[var] = (ob2, r2)
+                ob2, r2 = twins[var]
+                mpfb_pose(r2, Q)
+                r2.matrix_world = M @ pair @ MPFB_FLIP
+                ob2.hide_render = False
             bpy.context.view_layer.update()
         else:
             key = (job["pose"], job["side"])
@@ -377,17 +608,24 @@ def main():
             return [(q.dot(right) / ortho + 0.5) * res, (0.5 - q.dot(up) / ortho) * res, (P - cam.location).dot(-d)]
 
         hand = hands[key]
+        twin = twins[key][0] if mpfb and key in twins and not twins[key][0].hide_render else None
         base = os.path.join(out, job["name"])
         cyl.hide_render = True
         hand.data.materials.clear(); hand.data.materials.append(mn); shoot(scene, base + ".hand_n.png", False)
         hand.data.materials.clear(); hand.data.materials.append(mz); shoot(scene, base + ".hand_z.png", True)
+        if mpfb and cfg.get("details", True):
+            hand.data.materials.clear(); hand.data.materials.append(md); shoot(scene, base + ".hand_d.png", False)
+            hand.data.materials.clear(); hand.data.materials.append(mk); shoot(scene, base + ".hand_k.png", False)
         info = {"res": res, "ortho": ortho, "dist": DIST, "z_lo": DIST - 1.0, "z_span": 2.0, "az": job["az"],
                 "el": job["el"], "side": job["side"], "pose": job["pose"], "model": "mpfb" if mpfb else "capsule",
-                "variant": key if mpfb else None,
+                "variant": key if mpfb else None, "roll": job.get("roll", 0.0), "pitch": job.get("pitch", 0.0),
+                "pair": twin is not None,
                 "pts": {"wrist": proj((0, 0, 0)), "axis": proj((0, 0, 1.0)), "stub": proj((0, 0, -0.08)),
                         "thumb_dir": proj((1.0, 0, 0)), "palm_dir": proj((0, 1.0, 0))}}
-        if job["pose"] == "grip":
+        if held:
             hand.hide_render = True
+            if twin is not None:
+                twin.hide_render = True
             cyl.hide_render = False
             c, ax = Vector(CYL["c"]), Vector(CYL["axis"]).normalized()
             cyl.data.materials.clear(); cyl.data.materials.append(mn); shoot(scene, base + ".cyl_n.png", False)
@@ -397,6 +635,8 @@ def main():
             info["cyl_r"] = CYL["r"]
             cyl.hide_render = True
             hand.hide_render = False
+            if twin is not None:
+                twin.hide_render = False
         json.dump(info, open(base + ".json", "w"), indent=1)
         print(f"[hand] {job['name']}", flush=True)
 
