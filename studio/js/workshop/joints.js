@@ -274,5 +274,5 @@ function close(force) {
 }
 
 // <exports>
-export { JC, STATE, cutState, openJoints };
+export { JC, STATE, cutState, keepState, openJoints };
 // </exports>

@@ -298,6 +298,18 @@ def cut_proposal(build: str) -> dict:
     return {"build": build, "ready": ready, "job": job, "views": views}
 
 
+@ops.op("character.cut_joints", read_only=True)
+def cut_joints(build: str) -> dict:
+    """Where a build's joint check stands, without starting a fit (the Race tab's Cut row): {"build", "ready",
+    "views": the same per-view entries as character.cut_proposal ("ready": fitted, "saved": Eric's joints or None,
+    "saved_on_this")}. Needs the build's figure front and back approved.
+    """
+    _sex(build)
+    from hdart.tools.character import puppet_cut
+    views = puppet_cut.proposal_doc(build)
+    return {"build": build, "ready": all(v["ready"] for v in views.values()), "views": views}
+
+
 @ops.op("character.cut_preview", read_only=True)
 def cut_preview(build: str, view: str, joints: dict | None = None) -> dict:
     """Re-cut one view of a build on its proposal with these joints, without saving (CPU, a few seconds, no fit, no

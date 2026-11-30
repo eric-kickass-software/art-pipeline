@@ -5,7 +5,7 @@ import { get, post } from "../api.js";
 import { stripHtml } from "../ramp-chips.js";
 // <imports>
 import { $, esc, guard, img, jobs, openInEditor, queue } from "./common.js";
-import { cutState, openJoints } from "./joints.js";
+import { cutState, keepState, openJoints } from "./joints.js";
 // </imports>
 const ORDER = ["medium", "style", "proportions", "view", "rendering", "framing", "world"];
 // ------------------------------------------------------------------ races
@@ -61,7 +61,10 @@ async function loadRace() {
   await Promise.all(["unisex", "male", "female"].map(async sex => {
     try { RC.paint[sex] = await get("character.paint_state", { build: `${RC.race}.${sex}` });
       const ps = await get("character.paint_spec", { build: `${RC.race}.${sex}` }); RC.pspec = ps; RC.pcomposed[sex] = ps.composed; }
-    catch (e) { RC.paint[sex] = null; } }));
+    catch (e) { RC.paint[sex] = null; }
+    const b = (RC.st.builds || {})[sex];   // the Cut row's joints line: fitted / nudged, read without starting a fit
+    if (sex !== "unisex" && b && b.front.approved && b.back.approved)
+      try { keepState(await get("character.cut_joints", { build: `${RC.race}.${sex}` })); } catch (e) { } }));
   const doc = RC.st.spec;
   $("raceSel").innerHTML = Object.entries(doc.races).map(([id, r]) => `<option value="${id}" ${id===RC.race?"selected":""}>${r.name} (${id})</option>`).join("");
   const r = doc.races[RC.race];
