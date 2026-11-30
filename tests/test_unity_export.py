@@ -8,7 +8,7 @@ from PIL import Image
 import hdart.tools.character.puppet_paint as ppt
 import hdart.tools.character.puppet_face as pf
 import hdart.export.unity_export as ue
-from hdart.core import config
+from hdart.core import config, store
 from hdart.core.fake_comfy import FakeComfy
 
 tmp = Path(tempfile.mkdtemp())
@@ -40,6 +40,15 @@ for v in ("front", "back"):
         assert size == ia.shape[1::-1] == (w, h) and 0 <= x and x + w <= 256 and y + h <= 256, p
         assert len(p["pivot"]) == 2 and (p["end"] is None) == (p["name"] == "head"), p
         assert set(np.unique(ia[..., 1][ia[..., 3] > 0])) <= {ue.SKIN}, p["name"]   # only skin is indexed on bare parts
+
+# a face harvested from a cut belongs to one build: it is exported only when it is in the face set, marked with its sex
+fd = pf.out_dir("human", "face") / "c_one"; fd.mkdir(parents=True)
+L = np.zeros((1152, 1152, 4), np.uint8); L[300:320, 560:600] = (40, 30, 30, 255); Image.fromarray(L).save(fd / "layer_front.png")
+store.write_meta(fd, "face", seed=1, race="human", kind="face", on="human.female", from_cut=True)
+assert json.loads((Path(ue.export("human", size=256)) / "puppet.json").read_text())["faces"] == []   # no set: left out
+pf.set_member("human", "face", "c_one")
+faces = json.loads((Path(ue.export("human", size=256)) / "puppet.json").read_text())["faces"]
+assert [(f["id"], f.get("only")) for f in faces] == [("face.c_one", "female")], faces
 
 # a re-export replaces the race's folder (stale files go), other races stay
 (d / "stale.png").write_bytes(b"x"); (ue.out_root() / "elf").mkdir()

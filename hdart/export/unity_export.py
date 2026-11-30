@@ -7,7 +7,9 @@ Unity puppet (Presentation/Characters/PuppetArt.cs) builds a rig from it and the
                           the joints in canvas px; the hair and face sets; the race's skin / hair / eye ramps
   <sex>/<view>/<part>     each body part of the sex's approved paint (else its newest), cropped
   hair/<id>/<view>        each hairstyle of the race's hair set (else every finished hair candidate)
-  face/<id>/front         each face of the race's face set (else every finished face candidate); front only
+  face/<id>/front         each face of the race's face set (else every finished face candidate); front only. A face
+                          entry with `only` ("male" / "female") was harvested from that build's cut and sits where the
+                          face was on that head: the game offers it on that sex only; it is exported only from the set
 
 Every image comes with an index map (`*.idx.png`): R = cel level (0 = darkest; 254 = a hair outline), G = colour
 channel (0 = keep the painted colour, 1 = skin, 2 = hair, 3 = eyes), A = mask. The game colours channel pixels from
@@ -58,7 +60,8 @@ def _cands(race, kind):
     in_set = [d / c for c in pf.face_sets(ws.load_state(), race)[kind] if (d / c).is_dir()]
     if in_set:
         return in_set
-    return sorted((p for p in d.iterdir() if p.is_dir() and not (p / "progress.json").exists() and (p / "layer_front.png").exists()),
+    return sorted((p for p in d.iterdir() if p.is_dir() and not (p / "progress.json").exists() and (p / "layer_front.png").exists()
+                   and not pf.only_on(store.read_meta(p))),   # a one-build face (harvested from a cut) goes out only when chosen
                   key=lambda p: p.stat().st_mtime)
 
 
@@ -141,6 +144,8 @@ def _layers(race, kind, size, d):
     for c in _cands(race, kind):
         meta = store.read_meta(c)
         e = {"id": f"{kind}.{c.name}", "seed": meta.get("seed"), "views": {}}
+        if pf.only_on(meta):   # sits where the face was on one build's head: the game offers it on that sex only (R-024)
+            e["only"] = pf.only_on(meta).split(".", 1)[1]
         for v in (VIEWS if kind == "hair" else ("front",)):
             lf, lv = c / f"layer_{v}.png", c / f"levels_{v}.png"
             if not lf.exists():
