@@ -21,7 +21,10 @@ rest pose are the approved image, pixel for pixel.
                thing left to paint: the torso's and head's by FLUX (puppet_paint.complete_pass), a limb's as a plain
                rounded cap in the limb's own colour.
 
-    cut_view(spec, view, img, height)  -> Cut (template view, parts, visible masks, fit scores)
+    cut_view(spec, view, img, height)  -> Cut (template view, parts, visible masks, fit scores); with a proposal (and
+                                          joints), no fit: the joint check's re-cut (with_joints)
+    view_cut / proposal_for            -> the fit kept per figure file (work/cache/cut_proposal), so a re-cut is 2-3 s
+    save_joints / saved_joints         -> Eric's joints per approved figure file (workshop.json), used by cut()
     overlay(cut)                       -> the cut drawn over the figure, for review
     joint_miss(cut)                    -> how far each joint is from its two parts' border (0 = through it)
     cut(build, seed)                   -> a paint candidate (sprites/ai/paint/<build>/<id>/) from the build's approved
@@ -29,16 +32,21 @@ rest pose are the approved image, pixel for pixel.
                                           template.json, so the editor, bands, faces and the export take it as it is
 """
 import copy
+import datetime
+import functools
+import hashlib
 import json
+import time
 from dataclasses import dataclass, field
+from pathlib import Path
 
 import numpy as np
 from PIL import Image, ImageDraw
 
-from hdart.core import jobs, store
+from hdart.core import config, jobs, store
 from hdart.imaging import imageops
-from hdart.tools.character import (figure_check as fc, mannequin_fit as mf, puppet_paint as ppt, puppet_template as pt,
-                                   races, rig, workshop as ws)
+from hdart.tools.character import (figure_check as fc, mannequin_fit as mf, puppet as pp, puppet_paint as ppt,
+                                   puppet_template as pt, races, rig, workshop as ws)
 
 FLAG = 0.8          # a part under this fit score is called out
 RING = 14           # canvas px around a template part, where the template says background, that should be free of art
@@ -137,19 +145,27 @@ def figure_box(parts: dict, order) -> tuple:
     return xs.min(), ys.min(), xs.max() + 1, ys.max() + 1
 
 
+def placement(img: Image.Image, box: tuple, height: float = 1.0) -> tuple:
+    """Where place() puts the figure of `img`: ((x0, y0, x1, y1) its crop in img px, (x0, y0, x1, y1) where that crop
+    lands on the paint canvas, the figure mask of img)."""
+    fg = mf.foreground(img.convert("RGB"))
+    fg = imageops.components(fg, max(200, int(fg.sum() * 0.01)))   # specks away from the figure don't frame it
+    ys, xs = np.nonzero(fg); x0, y0, x1, y1 = int(xs.min()), int(ys.min()), int(xs.max() + 1), int(ys.max() + 1)
+    k = (box[3] - box[1]) * height / (y1 - y0)
+    w, h = max(1, round((x1 - x0) * k)), max(1, round((y1 - y0) * k))
+    px = round((box[0] + box[2]) / 2 - w / 2); py = int(box[3] - h)
+    if py < 4:   # taller than the canvas has room for: the feet give way, never the head
+        py = 4
+    return (x0, y0, x1, y1), (int(px), py, int(px) + w, py + h), fg
+
+
 def place(img: Image.Image, box: tuple, height: float = 1.0) -> tuple:
     """The figure of `img` (on white) on the paint canvas: as tall as the template figure `box` x `height`, standing on
     its ground line, centred on it. Returns (rgb on white, figure mask)."""
-    img = img.convert("RGB"); fg = mf.foreground(img)
-    fg = imageops.components(fg, max(200, int(fg.sum() * 0.01)))   # specks away from the figure don't frame it
-    ys, xs = np.nonzero(fg); x0, y0, x1, y1 = xs.min(), ys.min(), xs.max() + 1, ys.max() + 1
-    k = (box[3] - box[1]) * height / (y1 - y0)
-    w, h = max(1, round((x1 - x0) * k)), max(1, round((y1 - y0) * k))
+    img = img.convert("RGB"); (x0, y0, x1, y1), (px, py, px1, py1), fg = placement(img, box, height); w, h = px1 - px, py1 - py
     art = img.crop((x0, y0, x1, y1)).resize((w, h), Image.LANCZOS)
     m = Image.fromarray(np.where(fg[y0:y1, x0:x1], 255, 0).astype(np.uint8)).resize((w, h), Image.BILINEAR)
-    N = rig.N; px = round((box[0] + box[2]) / 2 - w / 2); py = box[3] - h
-    if py < 4:   # taller than the canvas has room for: the feet give way, never the head
-        py = 4
+    N = rig.N
     rgb = Image.new("RGB", (N, N), (255, 255, 255)); rgb.paste(art, (px, py))
     mask = Image.new("L", (N, N), 0); mask.paste(m, (px, py))
     a = imageops.erode_cross(np.asarray(mask) > 127, TRIM)
@@ -795,19 +811,30 @@ def parts_from(order, shapes: dict, lab: np.ndarray) -> tuple:
     return own, alpha
 
 
-def cut_view(spec: dict, view: str, img: Image.Image, height: float = 1.0) -> Cut:
-    """Fit and cut one view of a figure (CPU only). `spec` is the base template."""
-    V0 = spec["views"][view]; order = V0["order"]; S = rig.S
-    base = pt.render(spec, view, S)
+def cut_view(spec: dict, view: str, img: Image.Image, height: float = 1.0, joints: dict | None = None,
+             proposal: dict | None = None, flat: bool = False) -> Cut:
+    """Fit and cut one view of a figure (CPU only). `spec` is the base template. With a `proposal` (a fit kept by
+    proposal_for: the build's view as fitted) no fit runs: that view is cut again, its joints moved to `joints` when
+    given (with_joints; joints_of's shape, rig px). `flat` (with a proposal): the shapes unshaded (flat_shapes), same
+    parts and borders, for a quick preview."""
+    if joints is not None and proposal is None:
+        raise ValueError("a joints override moves a proposal's joints: give the proposal (proposal_for)")
+    V0 = spec["views"][view]; order = V0["order"]; S = rig.S; flat = flat and proposal is not None
+    render = flat_shapes if flat else pt.render
+    base = render(spec, view, S)
     rgb, fg = place(img, figure_box(base, order), height)
-    fit_fg, extras = body(rgb, fg)
-    fits = fit_view(V0, base, fit_fg)
-    V = build_template(V0, fits, S)
+    if proposal is None:
+        fit_fg, extras = body(rgb, fg)
+        fits = fit_view(V0, base, fit_fg)
+        V = build_template(V0, fits, S); scores = {n: round(f.score, 2) for n, f in fits.items()}
+    else:   # the fit's scores and figure check stay the proposal's: they say how the fit went, not the nudge
+        V = copy.deepcopy(proposal["V"]) if joints is None else with_joints(proposal["V"], joints)
+        fits, scores, extras, fit_fg = {}, dict(proposal["scores"]), dict(proposal["extras"]), proposal.get("body")
     one = copy.deepcopy(spec); one["views"] = {view: V}
-    shapes = pt.render(one, view, S)
+    shapes = render(one, view, S)
     lab = labels(order, shapes, fg, V)
     own, alpha = parts_from(order, shapes, lab)
-    return Cut(view, V, rgb, fg, shapes, own, alpha, fits, {n: round(f.score, 2) for n, f in fits.items()}, fit_fg, extras)
+    return Cut(view, V, rgb, fg, shapes, own, alpha, fits, scores, fit_fg, extras)
 
 
 def rebuilt_error(cut: Cut) -> float:
@@ -839,9 +866,9 @@ def joint_miss(cut: Cut) -> dict:
 COLOURS = [(230, 60, 60), (60, 130, 230), (240, 160, 30), (150, 70, 210), (30, 170, 130), (220, 90, 170), (120, 150, 40)]
 
 
-def overlay(cut: Cut, hidden: bool = True) -> Image.Image:
+def overlay(cut: Cut, hidden: bool = True, borders: bool = False) -> Image.Image:
     """The cut drawn over the figure for review: each part's own pixels tinted, hidden ends hatched lighter, the fitted
-    shapes' outlines, bones and joints."""
+    shapes' outlines, bones and joints; `borders`: the parts' borders as dark lines too (the joint check)."""
     order = cut.V["order"]; im = cut.rgb.astype(float); S = rig.S
     edge = lambda m: m & ~(np.roll(m, 1, 0) & np.roll(m, -1, 0) & np.roll(m, 1, 1) & np.roll(m, -1, 1))
     for i, n in enumerate(order):
@@ -853,6 +880,14 @@ def overlay(cut: Cut, hidden: bool = True) -> Image.Image:
             h = cut.alpha[n] & ~cut.own[n]; yy, xx = np.mgrid[:h.shape[0], :h.shape[1]]
             im[h & ((xx + yy) % 6 < 2)] = c
         im[edge(cut.shapes[n][0][..., 3] > 127)] = c * 0.6
+    if borders:   # a pixel whose right or lower neighbour has another owner, both sides drawn: a 2 px line
+        lab = np.full(cut.fg.shape, -1, np.int16)
+        for i, n in enumerate(order):
+            lab[cut.own[n]] = i
+        b = np.zeros(lab.shape, bool)
+        for ax in (0, 1):
+            d_ = (lab != np.roll(lab, -1, ax)) & (lab >= 0) & (np.roll(lab, -1, ax) >= 0); b |= d_ | np.roll(d_, 1, ax)
+        im[b] = (15, 15, 15)
     out = Image.fromarray(np.clip(im, 0, 255).astype(np.uint8)); d = ImageDraw.Draw(out)
     for n, L in cut.V["limbs"].items():
         a, b = rig.joint(cut.V, L["from"]) * S, rig.joint(cut.V, L["to"]) * S
@@ -864,6 +899,157 @@ def overlay(cut: Cut, hidden: bool = True) -> Image.Image:
     for q in (nk, pv):
         d.ellipse([q[0] - 7, q[1] - 7, q[0] + 7, q[1] + 7], fill=(255, 220, 0), outline=(20, 20, 20), width=2)
     return out
+
+
+# ----------------------------------------------------------------------------- joints (the joint check)
+
+LIMB_JOINTS = ("pivot", "mid", "end", "tip")   # per limb, down its chain
+BODY_JOINTS = ("neck", "pelvis", "crotch")
+SEGS = (("upper", "pivot", "mid"), ("lower", "mid", "end"), ("hand", "end", "tip"))
+MIN_BONE = 3.0   # rig px: a joint moved onto its chain neighbour would leave a bone without a direction
+
+
+def _limbs(V) -> list:
+    return sorted({n.split(".")[0] for n in V["limbs"]})
+
+
+def joints_of(V: dict) -> dict:
+    """The joints of a view the joint check may move, in rig px (as template.json has them): {limb: {pivot, mid, end,
+    tip: [x, y]}, neck, pelvis, crotch: [x, y]}."""
+    out = {k: {j: [float(v) for v in V["joints"][k][j]] for j in LIMB_JOINTS} for k in _limbs(V)}
+    out.update({n: [float(v) for v in V["joints"][n]] for n in BODY_JOINTS})
+    return out
+
+
+def merged_joints(V: dict, joints: dict | None) -> dict:
+    """joints_of(V) with `joints` laid over it: the same shape, or flat names as rig.joint takes them ("legB.end":
+    [x, y]); only what is given moves. A name V doesn't have, a point off the rig canvas, or a joint on its chain
+    neighbour is refused (ValueError)."""
+    out = joints_of(V); flat = {}
+    for k, v in (joints or {}).items():
+        flat.update({f"{k}.{j}": q for j, q in v.items()} if isinstance(v, dict) else {k: v})
+    for name, q in flat.items():
+        k, _, j = name.partition(".")
+        if not ((k in BODY_JOINTS and not j) or (k in out and k not in BODY_JOINTS and j in LIMB_JOINTS)):
+            raise ValueError(f"no joint {name!r}: <limb>.<joint> ({', '.join(_limbs(V))}; {', '.join(LIMB_JOINTS)}) "
+                             f"or {', '.join(BODY_JOINTS)}")
+        try:
+            x, y = (float(c) for c in q)
+        except (TypeError, ValueError):
+            raise ValueError(f"joint {name!r}: give [x, y] in rig px, not {q!r}") from None
+        if not (0 <= x <= rig.PX and 0 <= y <= rig.PX):
+            raise ValueError(f"joint {name!r} at {x:.0f}, {y:.0f} is off the rig canvas (0..{rig.PX} rig px)")
+        if j:
+            out[k][j] = [x, y]
+        else:
+            out[k] = [x, y]
+    for k in _limbs(V):
+        for seg, a, b in SEGS:
+            if np.hypot(*np.subtract(out[k][b], out[k][a])) < MIN_BONE:
+                raise ValueError(f"{k}.{a} and {k}.{b} are under {MIN_BONE:.0f} rig px apart: the {seg} bone needs a length")
+    return out
+
+
+def moved(V: dict, joints: dict) -> list:
+    """The joints (flat names) where `joints` differs from V's by more than 0.1 rig px."""
+    a, b = joints_of(V), merged_joints(V, joints); out = []
+    for k in _limbs(V):
+        out += [f"{k}.{j}" for j in LIMB_JOINTS if np.hypot(*np.subtract(a[k][j], b[k][j])) > 0.1]
+    return out + [n for n in BODY_JOINTS if np.hypot(*np.subtract(a[n], b[n])) > 0.1]
+
+
+def with_joints(V: dict, joints: dict) -> dict:
+    """The build's view V (a proposal) with its joints moved to `joints` (merged_joints): no fit, only the rig moves.
+    A limb's outline stays in its bone's frame, so it follows its bones; its width stays in rig px (the outline's
+    offsets across the bone are px, not a share of the bone's length) and so does a cap's reach past its joints, so a
+    moved knee keeps the leg as thick and its caps round. The torso's outline and waist seam go through a warp that
+    takes its joints (neck, pelvis, crotch, the limbs' pivots) where they were moved, the identity when none moved; the
+    head and its face move with the neck. Unmoved, V comes back as it is."""
+    J = merged_joints(V, joints); out = copy.deepcopy(V); r1 = lambda z: [round(float(z.real), 1), round(float(z.imag), 1)]
+    cx = lambda p: complex(float(p[0]), float(p[1]))
+    for k in _limbs(V):
+        old = V["joints"][k]
+        for seg, a, b in SEGS:
+            L0 = abs(cx(old[b]) - cx(old[a])) or 1.0; L1 = abs(cx(J[k][b]) - cx(J[k][a])) or 1.0
+            if abs(L1 - L0) > 0.05:   # t is a share of the bone; a cap's reach past it (t < 0, t > 1) is kept in px
+                r = L0 / L1
+                out["limbs"][f"{k}.{seg}"]["points"] = [[round(float(t * r if t < 0 else 1 + (t - 1) * r if t > 1 else t), 3), n]
+                                                        for t, n in V["limbs"][f"{k}.{seg}"]["points"]]
+        for j in LIMB_JOINTS:
+            if abs(cx(J[k][j]) - cx(old[j])) > 0.05:
+                out["joints"][k][j] = r1(cx(J[k][j]))
+    names = list(BODY_JOINTS) + [f"{k}.pivot" for k in _limbs(V)]
+    at = lambda W, n: cx(W[n.split(".")[0]][n.split(".")[1]] if "." in n else W[n])
+    src = np.array([at(V["joints"], n) for n in names]); dst = np.array([at(J, n) for n in names])
+    if np.abs(dst - src).max() > 0.05:
+        keep = []   # two joints on one spot would tear the warp: the first wins
+        for i in range(len(src)):
+            if all(abs(src[i] - src[j]) > 3 for j in keep):
+                keep.append(i)
+        s_, w_, a_ = _tps(src[keep], dst[keep])
+
+        def warp(p):
+            z = cx(p) / 1000
+            return 1000 * complex(_tps_u(np.abs(z - s_)) @ w_ + a_[0] + a_[1] * z.real + a_[2] * z.imag)
+        out["shapes"]["torso"]["points"] = [r1(warp(p)) for p in V["shapes"]["torso"]["points"]]
+        w = V["seams"]["waist"]; out["seams"]["waist"] = {**w, "y": r1(warp([V["joints"]["pelvis"][0], w["y"]]))[1]}
+    for n in BODY_JOINTS:
+        if abs(cx(J[n]) - cx(V["joints"][n])) > 0.05:
+            out["joints"][n] = r1(cx(J[n]))
+    dn = cx(J["neck"]) - cx(V["joints"]["neck"])
+    if abs(dn) > 0.05:
+        sh = lambda p: r1(cx(p) + dn); hd = out["shapes"]["head"]
+        hd["points"] = [sh(p) for p in V["shapes"]["head"]["points"]]
+        fc_ = V["shapes"]["head"].get("face")
+        if fc_:
+            hd["face"] = {**fc_, "eyes": [sh(p) for p in fc_["eyes"]], "mouth": sh(fc_["mouth"]), "center": [sh(p) for p in fc_["center"]]}
+    return out
+
+
+def inits_of(c: Cut) -> dict:
+    """{part: RGBA} a cut's parts before FLUX: the figure's own pixels, the hidden end in the part's own colour (the
+    shape's shading, tinted from the pixels beside it): what the hidden-ends pass starts from."""
+    ramp = fc.figure_tint(c.rgb, c.fg); out = {}
+    for n in c.V["order"]:
+        sh = c.shapes[n][0].copy(); sh[..., 3] = 255
+        ini = ppt.tinted(sh, part_tint(c.rgb, c.own[n], c.alpha[n] & ~c.own[n], ramp))
+        ini[..., 3] = np.where(c.alpha[n], 255, 0).astype(np.uint8); ini[c.own[n], :3] = c.rgb[c.own[n]]; out[n] = ini
+    return out
+
+
+def flat_shapes(spec: dict, view: str, s: int = rig.S) -> dict:
+    """puppet_template.render's parts without the clay shading and guides: {part: (rgba, None, pivot)}, the same alpha
+    (so the same labels and hidden ends) in a tenth of the time, the rgb flat clay. For the joint check's previews."""
+    V = spec["views"][view]; N = rig.PX * s; out = {}
+    for n in V["order"]:
+        if n in V["limbs"]:
+            L = V["limbs"][n]; cov = pt._poly_cov(N, s, pt._catmull(pt.limb_world(V, L)), soft=0.6); piv = rig.joint(V, L["from"])
+        else:
+            sh = V["shapes"][n]; cov = pt._poly_cov(N, s, pt._catmull(sh["points"]) if "points" in sh else sh["poly"])
+            piv = rig.joint(V, "pelvis" if n == "torso" else "neck")
+        rgba = np.zeros((N, N, 4), np.uint8); rgba[..., :3] = pt.CLAY; rgba[..., 3] = (cov * 255).astype(np.uint8)
+        out[n] = (rgba, None, piv)
+    return out
+
+
+def flat_parts(c: Cut) -> dict:
+    """{part: RGBA}: the figure's own pixels, the hidden end one flat colour (the median of the part's own, outline
+    left out). A quick stand-in for inits_of (whose tint reads around each end: seconds a part)."""
+    out = {}
+    for n in c.V["order"]:
+        px = c.rgb[c.own[n]].astype(int); px = px[px.sum(1) > 300]
+        im = np.zeros(c.rgb.shape[:2] + (4,), np.uint8); im[c.alpha[n]] = tuple(np.median(px, 0).astype(int)) + (255,) if len(px) else (200, 200, 200, 255)
+        im[c.own[n], :3] = c.rgb[c.own[n]]; out[n] = im
+    return out
+
+
+def posed(c: Cut, spec: dict, phase: float = 0.25, clip: str = "walk") -> Image.Image:
+    """One frame of the walk (rig px, on the previews' grey) from a cut's parts before FLUX with flat caps
+    (flat_parts), for the joint check: a moved joint shows where the part now bends."""
+    one = copy.deepcopy(spec); one["views"] = {c.view: c.V}; order = c.V["order"]
+    parts = rig.pivots(one, c.view, flat_parts(c))
+    B2, pieces = pt.rig_from(pt.rig_from_spec(one, c.view), parts); B2["rigid"] = (pieces, order)
+    return pp.on_bg(pp.render(B2, c.view, phase, clip))
 
 
 # ----------------------------------------------------------------------------- the candidate
@@ -890,6 +1076,171 @@ def figures(build: str) -> dict:
     return out
 
 
+def _height(build: str) -> float:
+    return float(races.races_doc()["races"][build.split(".", 1)[0]].get("height", 1.0))
+
+
+# ----------------------------------------------------------------------------- the fit's proposal, Eric's joints
+# The cut in two steps with Eric in between: the fit (about 40 s a view) is kept as a proposal per figure file, so the
+# joint check re-cuts without fitting (labels, 2-3 s); the joints he leaves are saved per approved figure file in
+# workshop.json (builds.<build>.cut_joints.<figure file>), and cut() finishes with them.
+
+CUT_MARK = "# " + "-" * 77 + " cut\n"   # the fit's code is this file down to here
+
+
+@functools.lru_cache(maxsize=None)
+def fit_code() -> str:
+    """A hash of the fit's code (this file down to the cut section, and figure_check): a proposal made by other code
+    is not used."""
+    src = Path(__file__).read_text(encoding="utf-8").split(CUT_MARK)[0] + Path(fc.__file__).read_text(encoding="utf-8")
+    return hashlib.sha1(src.encode("utf-8")).hexdigest()[:12]
+
+
+def proposal_dir() -> Path:
+    """<data>/work/cache/cut_proposal: one <key>.json (+ <key>_body.png) per fitted figure view."""
+    return config.data_dir() / "work" / "cache" / "cut_proposal"
+
+
+def proposal_key(spec: dict, view: str, path, height: float = 1.0) -> str:
+    """What a proposal is good for: the figure file's bytes, the template's view, the race's height, the fit's code.
+    Any change gives another key, so a stale proposal is never read (old files just stay)."""
+    h = hashlib.sha1(Path(path).read_bytes())
+    h.update(json.dumps(spec["views"][view], sort_keys=True).encode()); h.update(f"|{view}|{float(height)}|{fit_code()}".encode())
+    return h.hexdigest()[:16]
+
+
+def proposal_for(spec: dict, view: str, path, height: float = 1.0) -> dict | None:
+    """The kept proposal of a figure file's view ({"key", "figure", "V" (the build's view as fitted), "scores",
+    "extras", "how", "placed", ...; "body": the fitted silhouette}), or None when there is none for this key."""
+    key = proposal_key(spec, view, path, height); f = proposal_dir() / f"{key}.json"
+    p = store.read_json(f) if f.exists() else None
+    if p is None:
+        return None
+    b = proposal_dir() / f"{key}_body.png"
+    p["body"] = np.asarray(Image.open(b)) > 127 if b.exists() else None
+    return p
+
+
+def _keep_proposal(c: Cut, spec: dict, view: str, path, height: float, secs: float) -> dict:
+    key = proposal_key(spec, view, path, height); d = proposal_dir(); d.mkdir(parents=True, exist_ok=True)
+    crop, box, _ = placement(Image.open(path), figure_box(pt.render(spec, view, rig.S), c.V["order"]), height)
+    try:
+        fig = ws.rel(path)
+    except ValueError:
+        fig = str(path)
+    p = {"key": key, "view": view, "figure": fig, "height": height, "fit_code": fit_code(),
+         "made": datetime.datetime.now().isoformat(timespec="seconds"), "seconds": round(secs, 1),
+         "placed": {"crop": list(crop), "box": list(box), "canvas": rig.N, "S": rig.S},
+         "V": c.V, "scores": c.scores, "extras": {k: v for k, v in c.extras.items() if k != "blobs"},
+         "how": dict(getattr(c.fits.get("torso"), "how", {})),
+         "fits": {n: {"s_len": round(f.s_len, 3), "s_wid": round(f.s_wid, 3)} for n, f in c.fits.items()}}
+    store.write_json(d / f"{key}.json", p)
+    if c.body is not None:
+        Image.fromarray(np.where(c.body, 255, 0).astype(np.uint8)).save(d / f"{key}_body.png")
+    return {**p, "body": c.body}
+
+
+def view_cut(spec: dict, view: str, path, height: float = 1.0, joints: dict | None = None,
+             proposal: dict | None = None, flat: bool = False) -> tuple:
+    """(Cut, proposal) of a figure file's view: the kept proposal (or `proposal`) cut again without a fit, its joints
+    moved to `joints` when given; with none kept, the fit runs first and is kept. `flat`: as cut_view."""
+    p = proposal or proposal_for(spec, view, path, height); img = Image.open(path)
+    if p is None:
+        t = time.time(); c = cut_view(spec, view, img, height); p = _keep_proposal(c, spec, view, path, height, time.time() - t)
+        if joints is None:
+            return c, p
+    return cut_view(spec, view, img, height, joints, p, flat), p
+
+
+def propose(build: str) -> dict:
+    """Fit a build's approved figures where no proposal is kept yet; {view: proposal key}."""
+    spec = pt.load(); h = _height(build); out = {}
+    for v, path in figures(build).items():
+        p = proposal_for(spec, v, path, h) or view_cut(spec, v, path, h)[1]; out[v] = p["key"]
+    return out
+
+
+@jobs.kind("cut_fit", gpu=False)   # an approved figure -> the fit's proposal, for the joint check
+def _job_cut_fit(a):
+    return propose(a["build"])
+
+
+def saved_joints(build: str, view: str, s: dict | None = None) -> dict | None:
+    """Eric's joints for the approved figure of a build's view ({"view", "figure", "joints" (joints_of's shape),
+    "moved", "proposal" (the key they were set on), "saved"}), or None: none saved for that file."""
+    s = s or ws.load_state(); f = races.approved(s, build, view)
+    e = s["builds"].get(build, {}).get("cut_joints", {}).get(f) if f else None
+    return e if e and e.get("view") == view else None
+
+
+def other_joints(build: str, view: str, s: dict | None = None) -> list:
+    """Figure files of a build's view with saved joints that are not the approved one (a re-approved figure)."""
+    s = s or ws.load_state(); f = races.approved(s, build, view)
+    return sorted(k for k, e in s["builds"].get(build, {}).get("cut_joints", {}).items() if e.get("view") == view and k != f)
+
+
+def _proposal_of(build: str, view: str) -> tuple:
+    if view not in ("front", "back"):
+        raise ValueError(f"view {view!r}: front or back")
+    spec = pt.load(); path = figures(build)[view]; h = _height(build); p = proposal_for(spec, view, path, h)
+    if p is None:
+        raise ValueError(f"{build} {view}: no proposal yet (character.cut_proposal queues the fit)")
+    return spec, path, h, p
+
+
+def save_joints(build: str, view: str, joints: dict) -> dict:
+    """Save Eric's joints for the approved figure of a build's view (laid over the proposal's: merged_joints), so
+    every later cut of that file uses them. Returns the saved entry."""
+    _, path, _, p = _proposal_of(build, view); J = merged_joints(p["V"], joints)
+    e = {"view": view, "figure": ws.rel(path), "joints": J, "moved": moved(p["V"], J), "proposal": p["key"],
+         "saved": datetime.datetime.now().isoformat(timespec="seconds")}
+    with ws.edit_state() as s:
+        s["builds"].setdefault(build, {}).setdefault("cut_joints", {})[e["figure"]] = e
+    return e
+
+
+def clear_joints(build: str, view: str | None = None) -> list:
+    """Forget Eric's joints for the approved figure of one view (or both): the next cut is fitted. Returns the views
+    cleared."""
+    out = []
+    with ws.edit_state() as s:
+        cj = s["builds"].get(build, {}).get("cut_joints", {})
+        for v in ([view] if view else ["front", "back"]):
+            f = races.approved(s, build, v)
+            if f in cj and cj[f].get("view") == v:
+                del cj[f]; out.append(v)
+    return out
+
+
+def proposal_doc(build: str) -> dict:
+    """{view: ...} for the joint check: per view the approved figure file and, once fitted, the proposal's joints
+    (rig px), how the figure sits on the canvas (placed: crop in the file's px, box on the canvas, canvas px, S canvas
+    px per rig px), the fit's scores and torso `how`, and the saved joints if any ("saved", "saved_on_this": made on
+    this proposal, "others": files of this view with joints that aren't approved)."""
+    spec = pt.load(); h = _height(build); s = ws.load_state(); out = {}
+    for v, path in figures(build).items():
+        p = proposal_for(spec, v, path, h); sv = saved_joints(build, v, s)
+        out[v] = {"figure": ws.rel(path), "ready": p is not None, "saved": sv, "others": other_joints(build, v, s)}
+        if p:
+            out[v].update(key=p["key"], joints=joints_of(p["V"]), placed=p["placed"], scores=p["scores"], how=p["how"],
+                          made=p["made"], seconds=p["seconds"], saved_on_this=bool(sv and sv.get("proposal") == p["key"]))
+    return out
+
+
+def preview_joints(build: str, view: str, joints: dict | None = None) -> dict:
+    """The joint check's preview of one view, without saving (CPU, no fit): the proposal cut again with `joints` laid
+    over its joints (None: the saved joints, else the proposal's). {"overlay": the cut on the canvas (PIL image,
+    part borders drawn), "posed": a walk frame from the parts with flat caps, "joint_miss", "rebuilt_error", "joints"
+    (the whole set used), "moved"}."""
+    spec, path, h, p = _proposal_of(build, view)
+    if joints is None:
+        sv = saved_joints(build, view); joints = sv["joints"] if sv else {}
+    J = merged_joints(p["V"], joints)
+    c, _ = view_cut(spec, view, path, h, J, p, flat=True)
+    return {"overlay": overlay(c, borders=True), "posed": posed(c, spec), "joint_miss": joint_miss(c),
+            "rebuilt_error": round(rebuilt_error(c), 4), "joints": J, "moved": moved(p["V"], J)}
+
+
 def cut(build: str, seed: int = 1, blank: bool = True) -> str:
     """Cut a build's approved figure (front + back) into a paint candidate; returns its id. Per view: fit + cut on the
     CPU, then one FLUX pass paints the hidden ends. With `blank`, the front head's face is taken off first
@@ -898,22 +1249,23 @@ def cut(build: str, seed: int = 1, blank: bool = True) -> str:
     spec = pt.load(); S = rig.S; P = ppt.composed(build)
     height = float(races.races_doc()["races"][race].get("height", 1.0))
     cid, d = store.new(ppt.out_dir(build), seed); (d / "parts").mkdir()
-    out_spec = copy.deepcopy(spec); fit = {}; prompts = {}; checks = {}
+    out_spec = copy.deepcopy(spec); fit = {}; prompts = {}; checks = {}; how_j = {}; notes = {}; st = ws.load_state()
     out_spec["from"] = {"build": build, "fitted": True, **{v: ws.rel(p) for v, p in src.items()}}
     try:
         for i, view in enumerate(("front", "back")):
-            store.progress(d, 1 + 2 * i, 5, f"fitting the rig to the figure ({view})", seed)
-            c = cut_view(spec, view, Image.open(src[view]), height)
+            # Eric's joints for this very figure file, else the proposal as fitted (kept, or fitted now and kept)
+            sv = saved_joints(build, view, st); prop = proposal_for(spec, view, src[view], height)
+            how_j[view] = "nudged" if sv else "fitted"
+            if not sv and other_joints(build, view, st):
+                notes[view] = f"joints saved for {', '.join(other_joints(build, view, st))}, not the approved figure: fitted"
+            store.progress(d, 1 + 2 * i, 5, f"{'cutting on the kept fit' if prop else 'fitting the rig to the figure'} ({view})", seed)
+            c, _ = view_cut(spec, view, src[view], height, sv["joints"] if sv else None, prop)
             V = c.V; order = V["order"]; out_spec["views"][view] = V; fit[view] = c.scores
             checks[view] = {k: c.extras[k] for k in ("flag", "hair_px", "other_px", "left_out", "note") if k in c.extras}
             overlay(c).save(d / f"cut_{view}.png"); Image.fromarray(c.rgb).save(d / f"figure_{view}.png")
-            ramp = fc.figure_tint(c.rgb, c.fg); parts, inits = {}, {}   # the hidden ends start from the figure's colours
+            inits = inits_of(c); parts = {}   # the hidden ends start from the figure's colours
             for n in order:
-                a = np.where(c.alpha[n], 255, 0).astype(np.uint8)
-                sh = c.shapes[n][0].copy(); sh[..., 3] = 255
-                ini = ppt.tinted(sh, part_tint(c.rgb, c.own[n], c.alpha[n] & ~c.own[n], ramp))
-                ini[..., 3] = a; ini[c.own[n], :3] = c.rgb[c.own[n]]; inits[n] = ini
-                h = c.shapes[n][0].copy(); h[..., 3] = a; parts[n] = (h,) + tuple(c.shapes[n][1:])
+                h = c.shapes[n][0].copy(); h[..., 3] = inits[n][..., 3]; parts[n] = (h,) + tuple(c.shapes[n][1:])
             px = c.rgb
             store.progress(d, 2 + 2 * i, 5, f"hidden ends ({view})", seed)
             if blank and view == "front":
@@ -943,6 +1295,8 @@ def cut(build: str, seed: int = 1, blank: bool = True) -> str:
         store.write_meta(d, "paint", seed=seed, prompts=prompts, inputs={v: ws.rel(p) for v, p in src.items()},
                          params={"cut": True, "height": height, "blank": blank}, build=build, fit=fit,
                          figure_check=checks,   # per view: hair found on the figure and left out of the fit
+                         joints=how_j,          # per view: "fitted" (the proposal) or "nudged" (Eric's, joint check)
+                         **({"joints_note": notes} if notes else {}),
                          template_edited=spec.get("edited"), template_made=spec.get("made"))
         (d / "template.json").write_text(json.dumps(out_spec, indent=1), encoding="utf-8")
         store.progress(d, 5, 5, "walk previews + skin bands", seed)

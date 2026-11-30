@@ -2,7 +2,8 @@
 
 `bench()` runs `puppet_cut.cut_view` on the approved figures of builds (or one image) and writes, per build, one sheet
 PNG (per view: the figure, the cut overlay, the overlay with the landmarks, the parts put back together) plus
-`scores.json`. Reads the data (`HD_DATA`), writes only into `out`. CLI: `hdart cut-bench`."""
+`scores.json`. Where Eric saved joints for the figure (the joint check), `joint_check` says how far each fitted joint is
+from his, per view. Reads the data (`HD_DATA`), writes only into `out`. CLI: `hdart cut-bench`."""
 import datetime
 import json
 import time
@@ -113,8 +114,21 @@ def _tile(im: Image.Image, box, label: str) -> Image.Image:
     return t
 
 
-def bench_view(spec: dict, view: str, img: Image.Image, height: float = 1.0, label: str = "") -> tuple:
-    """(tiles, scores dict) of one view: CPU only."""
+def joint_check(V: dict, joints: dict) -> dict:
+    """How far the fit's joints (V, the build's view) are from Eric's (saved by the joint check): {joint: canvas px},
+    plus "mean" and "max" (and "worst", its joint). The automatic fit scored against the human."""
+    a, b = pc.joints_of(V), pc.merged_joints(V, joints); d = {}
+    for k in sorted(a):
+        for j in (pc.LIMB_JOINTS if isinstance(a[k], dict) else (None,)):
+            p, q = (a[k][j], b[k][j]) if j else (a[k], b[k])
+            d[f"{k}.{j}" if j else k] = round(float(np.hypot(p[0] - q[0], p[1] - q[1]) * rig.S), 1)
+    worst = max(d, key=d.get)
+    return {"px": d, "mean": round(float(np.mean(list(d.values()))), 1), "max": d[worst], "worst": worst}
+
+
+def bench_view(spec: dict, view: str, img: Image.Image, height: float = 1.0, label: str = "", saved: dict | None = None) -> tuple:
+    """(tiles, scores dict) of one view: CPU only. `saved`: Eric's joints for this figure (puppet_cut.saved_joints):
+    the fit is scored against them too (joint_check)."""
     t = time.time(); c = pc.cut_view(spec, view, img, height); secs = time.time() - t
     lm = _landmarks(c.body if c.body is not None else c.fg); ov = pc.overlay(c)   # as the fit saw the figure
     out = c.extras.get("left_out", 0)
@@ -137,6 +151,8 @@ def bench_view(spec: dict, view: str, img: Image.Image, height: float = 1.0, lab
               "figure_check": {k: v for k, v in c.extras.items() if k != "blobs"},
               "seconds": round(secs, 1),
               "fits": {n: {"s_len": round(f.s_len, 2), "s_wid": round(f.s_wid, 2)} for n, f in c.fits.items()}}
+    if saved:
+        scores["joint_check"] = {**joint_check(c.V, saved["joints"]), "moved": saved.get("moved", []), "saved": saved.get("saved")}
     return tiles, scores
 
 
@@ -162,10 +178,12 @@ def bench(builds=None, out=None, views=("front", "back"), figure=None) -> dict:
         for b in (builds or approved_builds()):
             src = pc.figures(b); race = b.split(".", 1)[0]
             jobs.append((b, src, float(docs[race].get("height", 1.0))))
+    st = None if figure else ws.load_state()
     for name, src, height in jobs:
         rows = []; scores[name] = {}
         for v in views:
-            tiles, sc = bench_view(spec, v, Image.open(src[v]), height, name)
+            sv = None if figure else pc.saved_joints(name, v, st)   # Eric's joints for this very figure file
+            tiles, sc = bench_view(spec, v, Image.open(src[v]), height, name, sv)
             rows.append(tiles); scores[name][v] = sc
         sheets[name] = str(out / f"{name}.png"); _sheet(rows).save(sheets[name])
     (out / "scores.json").write_text(json.dumps(scores, indent=1), encoding="utf-8")

@@ -167,6 +167,39 @@ for k in ("armA", "armB", "legA", "legB"):
         z = border("torso", f"{k}.upper"); u = unit(J2(f"{k}.pivot") - J2("crotch"))
         assert len(z) > 10 and np.abs(((z - J2("crotch")) * np.conj(u)).imag).max() <= 1.5, k
 
+# ---- the joint check: a kept proposal is cut again without a fit (the same cut as the fit's), and a moved joint moves
+# the border with it: the knee 14 rig px down, the knee's border on the new knee's line
+fits_run = []; real_fit = pc.fit_view
+pc.fit_view = lambda *a, **kw: (fits_run.append(1), real_fit(*a, **kw))[1]
+prop = {"V": c2.V, "scores": c2.scores, "extras": c2.extras, "body": c2.body}
+assert pc.with_joints(c2.V, {}) == c2.V and pc.moved(c2.V, pc.joints_of(c2.V)) == []
+same = pc.cut_view(spec, "front", img2, proposal=prop)
+assert all((same.own[n] == c2.own[n]).all() and (same.alpha[n] == c2.alpha[n]).all() for n in order), "unmoved: the fit's cut"
+k0 = c2.V["joints"]["legA"]["mid"]; knee = [k0[0], k0[1] + 14]
+c3 = pc.cut_view(spec, "front", img2, joints={"legA.mid": knee}, proposal=prop)
+assert not fits_run, "no fit with an override"
+assert pc.rebuilt_error(c3) == 0 and c3.V["joints"]["legA"]["mid"] == knee and c3.V["joints"]["legB"] == c2.V["joints"]["legB"]
+assert [n for _, n in c3.V["limbs"]["legA.upper"]["points"]] == [n for _, n in c2.V["limbs"]["legA.upper"]["points"]], "widths kept"
+J3 = lambda n: complex(*(rig.joint(c3.V, n) * S))
+p, q, r = J3("legA.pivot"), J3("legA.mid"), J3("legA.end"); nrm = unit(unit(q - p) + unit(r - q))
+n_ = c3.own["legA.lower"]; ys_, xs_ = np.nonzero(c3.own["legA.upper"] & (np.roll(n_, 1, 0) | np.roll(n_, -1, 0) | np.roll(n_, 1, 1) | np.roll(n_, -1, 1)))
+z = xs_ + 1j * ys_; z0 = border("legA.upper", "legA.lower")
+assert len(z) > 10 and np.abs(((z - q) * np.conj(nrm)).real).max() <= 1.5, "the border on the moved knee"
+assert abs((z.imag.mean() - z0.imag.mean()) - 28) < 6, (z.imag.mean(), z0.imag.mean())   # 14 rig px = 28 canvas px down
+assert pc.joint_miss(c3)["legA.mid"] <= 2
+flat = pc.cut_view(spec, "front", img2, joints={"legA.mid": knee}, proposal=prop, flat=True)   # the preview's quick shapes
+assert all((flat.own[n] == c3.own[n]).all() and (flat.alpha[n] == c3.alpha[n]).all() for n in order)
+for bad in ({"legA.knee": knee}, {"tail": knee}, {"legA.mid": [k0[0], 9999]}, {"legA.mid": c2.V["joints"]["legA"]["pivot"]}):
+    try:
+        pc.merged_joints(c2.V, bad); raise SystemExit(f"accepted {bad}")
+    except ValueError:
+        pass
+try:
+    pc.cut_view(spec, "front", img2, joints={"legA.mid": knee}); raise SystemExit("an override without a proposal")
+except ValueError:
+    pass
+pc.fit_view = real_fit
+
 # ---- a race's height scales the placed figure
 _, small = pc.place(img, pc.figure_box(pt.render(spec, "front", S), order), 0.8)
 ys2 = np.nonzero(small)[0]
@@ -219,6 +252,32 @@ assert ue.live_joints(ppt.template_for(cd)) == {} and set(ue.live_joints(spec)) 
 
 # the race's height is what the cut places the figure at (cut_view above shows the scaling)
 assert meta["params"]["height"] == 1.0 and meta["params"]["blank"] is True
+
+# ---- the joint check around the cut: the fit was kept per figure file; Eric's joints saved for the approved back are
+# used by the next cut (no fit), and ignored once another back figure is approved
+assert meta["joints"] == {"front": "fitted", "back": "fitted"} and "joints_note" not in meta
+src = pc.figures("human.male")
+assert all(pc.proposal_for(spec, v, src[v]) for v in ("front", "back")), "the fit is kept"
+fits_run.clear(); pc.fit_view = lambda *a, **kw: (fits_run.append(1), real_fit(*a, **kw))[1]
+kb = tpl["views"]["back"]["joints"]["legB"]["mid"]; knee_b = [kb[0], kb[1] + 10]
+e = pc.save_joints("human.male", "back", {"legB": {"mid": knee_b}})
+assert e["moved"] == ["legB.mid"] and e["figure"] == ws.rel(src["back"]) and pc.saved_joints("human.male", "back")["joints"]["legB"]["mid"] == knee_b
+assert pc.saved_joints("human.male", "front") is None
+cid2 = pc.cut("human.male", seed=4); cd2 = ppt.out_dir("human.male") / cid2
+m2 = json.loads((cd2 / "meta.json").read_text(encoding="utf-8")); t2 = json.loads((cd2 / "template.json").read_text(encoding="utf-8"))
+assert not fits_run, "a re-cut doesn't fit again"
+assert m2["joints"] == {"front": "fitted", "back": "nudged"} and t2["views"]["back"]["joints"]["legB"]["mid"] == knee_b
+assert t2["views"]["front"] == tpl["views"]["front"], "the kept fit cuts as the fit did"
+other = d / "back_s2_1.png"; shutil.copy(src["back"], other)   # another back approved (same pixels: same kept fit)
+with ws.edit_state() as s:
+    s["builds"]["human.male"]["back"]["approved"] = ws.rel(other)
+assert pc.saved_joints("human.male", "back") is None and pc.other_joints("human.male", "back") == [ws.rel(src["back"])]
+cid3 = pc.cut("human.male", seed=5); m3 = json.loads((ppt.out_dir("human.male") / cid3 / "meta.json").read_text(encoding="utf-8"))
+t3 = json.loads((ppt.out_dir("human.male") / cid3 / "template.json").read_text(encoding="utf-8"))
+assert m3["joints"]["back"] == "fitted" and "not the approved figure" in m3["joints_note"]["back"], m3.get("joints_note")
+assert t3["views"]["back"]["joints"]["legB"]["mid"] == kb and not fits_run
+assert pc.clear_joints("human.male") == [] and pc.other_joints("human.male", "back")   # the other file's joints stay
+pc.fit_view = real_fit
 fake.stop()
 shutil.rmtree(tmp, ignore_errors=True)
 print("ok")

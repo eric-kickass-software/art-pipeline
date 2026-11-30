@@ -27,4 +27,12 @@ for s in sc["rig"]["shoulders"]:
     assert s is None or (s["up"] >= 1 / 3 and s["inside"]), sc["rig"]
 assert set(sc["rig_from"]) >= {"neck", "crotch", "armA.pivot", "legB.pivot"}, sc["rig_from"]
 assert not (tmp / "data").exists() or not any((tmp / "data").iterdir()), "wrote outside out"
+assert "joint_check" not in sc   # no joints saved for a loose figure
+
+# the fit against Eric's joints (the joint check): canvas px per joint, the mean and the worst
+from hdart.tools.character import puppet_template as pt
+V = pt.load()["views"]["front"]; e = V["joints"]["legA"]["end"]
+jc = cut_bench.joint_check(V, {"legA": {"end": [e[0] + 3, e[1] + 4]}})
+assert jc["px"]["legA.end"] == 10.0 and jc["worst"] == "legA.end" and jc["max"] == 10.0, jc
+assert sum(v > 0 for v in jc["px"].values()) == 1 and len(jc["px"]) == 4 * 4 + 3 and jc["mean"] == round(10 / 19, 1)
 print("ok")
