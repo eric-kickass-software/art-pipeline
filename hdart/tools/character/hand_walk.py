@@ -36,21 +36,22 @@ def cache_dir():
     return config.ROOT / "work" / "cache" / "a11_hands4"
 
 
-def relaxed_jobs(roll=None):
+def relaxed_jobs(roll=None, pose="relaxed"):
     """The relaxed renders, both views and sides; roll: {"<view>_<side>": forearm roll (deg, hand_model roll_pitch)},
-    missing = 0 (pass 4: no roll)."""
+    missing = 0 (pass 4: no roll). pose (pass 5b): another plain pose of hands_mpfb.json (relaxed_open, loose_fist),
+    rendered beside the relaxed one (generic_hands may fit on the relaxed render)."""
     roll = roll or {}
-    return [dict(name=f"{v}_relaxed_{s}", pose="relaxed", side=s, az=hp.CAMS[v][0], el=hp.CAMS[v][1],
+    return [dict(name=f"{v}_{p}_{s}", pose=p, side=s, az=hp.CAMS[v][0], el=hp.CAMS[v][1],
                  roll=float(roll.get(f"{v}_{s}", 0.0)))
-            for v in hp.CAMS for s in "LR"]
+            for p in dict.fromkeys(("relaxed", pose)) for v in hp.CAMS for s in "LR"]
 
 
-def relaxed_raw(var, roll=None):
-    """The relaxed renders of a variant (cached; one folder per roll set)."""
+def relaxed_raw(var, roll=None, pose="relaxed"):
+    """The relaxed (+ `pose`) renders of a variant (cached; one folder per roll set and pose)."""
     roll = {k: r for k, r in (roll or {}).items() if r}
-    tag = var + "".join(f"_{k}{int(r)}" for k, r in sorted(roll.items()))
+    tag = var + ("" if pose == "relaxed" else f"_{pose}") + "".join(f"_{k}{int(r)}" for k, r in sorted(roll.items()))
     raw = cache_dir() / "mpfb" / tag
-    hp.render_passes(raw, jobs=relaxed_jobs(roll), model="mpfb", variant=var, handle=hp.GRIP_MODE)
+    hp.render_passes(raw, jobs=relaxed_jobs(roll, pose), model="mpfb", variant=var, handle=hp.GRIP_MODE)
     return raw
 
 
@@ -90,29 +91,38 @@ def _lum(c):
     return 0.299 * c[0] + 0.587 * c[1] + 0.114 * c[2]
 
 
-def pick_levels(cnt, n_levels=5, key=None, min_contrast=0.0):
+def pick_levels(cnt, n_levels=5, key=None, min_contrast=0.0, deep=False):
     """(shadow, lit, highlight) levels from an arm's level counts: lit = the most used level, shadow = the next darker
     used one (else one darker, but never level 0 unless the arm uses it: on light skins it is nearly the line colour),
     highlight = the next lighter used one (else lit: no highlight tone).
     min_contrast (pass 5, with the skin key): the shadow is the nearest used darker level at least this much darker
-    than lit (luminance share), so the shading between the fingers shows (the half-orc's levels 2 and 3 differ ~7 %)."""
+    than lit (luminance share), so the shading between the fingers shows (the half-orc's levels 2 and 3 differ ~7 %).
+    deep (pass 5b): when no USED darker level is that much darker, any darker level of the key that is (never level
+    0, nearly the line colour, unless the arm uses it); and when the shadow would equal lit (a mostly shadowed arm on
+    its lowest usable level), lit moves up to the next lighter used level."""
     tot = sum(cnt.values()) or 1
     used = sorted(lv for lv, n in cnt.items() if n / tot >= LEVEL_SHARE)
     lit = max(cnt, key=cnt.get) if cnt else n_levels // 2
     darker = [lv for lv in used if lv < lit]
     lighter = [lv for lv in used if lv > lit]
+    if deep and lighter and not darker and lit <= 1:
+        lit, lighter = lighter[0], lighter[1:]
+        darker = [lv for lv in used if lv < lit]
     shadow = darker[-1] if darker else (lit - 1 if lit >= 2 else lit)
     if min_contrast > 0 and key is not None:
-        deep = [lv for lv in darker if _lum(key[lv]) <= (1 - min_contrast) * _lum(key[lit])]
-        if deep:
-            shadow = deep[-1]
+        far = lambda lv: _lum(key[lv]) <= (1 - min_contrast) * _lum(key[lit])
+        dp = [lv for lv in darker if far(lv)]
+        if not dp and deep:
+            dp = [lv for lv in range(1 if 0 not in used else 0, lit) if far(lv)]
+        if dp:
+            shadow = dp[-1]
     return shadow, lit, (lighter[0] if lighter else lit)
 
 
-def skin_cols(B, view, arm, min_contrast=0.0):
+def skin_cols(B, view, arm, min_contrast=0.0, deep=False):
     """The toon colours of one hand from the build's skin key at the levels its arm uses (part 2)."""
     key = skin_key(B)
-    sh, lit, hl = pick_levels(arm_levels(B, view, arm), len(key), key, min_contrast)
+    sh, lit, hl = pick_levels(arm_levels(B, view, arm), len(key), key, min_contrast, deep)
     return dict(levels=(sh, lit, hl), shadow=list(key[sh]), lit=list(key[lit]), hl=list(key[hl]))
 
 
@@ -168,13 +178,28 @@ HAND_LW = 0.65          # the hand's line width x the arm's: the figures draw th
                         # and in the 64 px walk the arm's full width made the generic hands dark claws)
 TRIM = 2.0             # forearm pixels farther than this past its cut (the figure's line running on into the hand) go
 # the generic hand's settings per pass (run_walk(look=...)): pass 4 as shipped, pass 5a after the side-by-side
-HAND_LOOK4 = dict(roll=None, variant=None, lw=HAND_LW, inner=hp.INNER_LW, valley=hp.VALLEY, trim=TRIM, contrast=0.0)
-LOOK_KEYS = ("lw", "inner", "valley", "trim", "contrast")       # the generic_hands options of a look
+HAND_LOOK4 = dict(roll=None, variant=None, lw=HAND_LW, inner=hp.INNER_LW, valley=hp.VALLEY, trim=TRIM, contrast=0.0,
+                  pose="relaxed", fit_pose="relaxed", across=1.0, look5b=None, deep=False)
+LOOK_KEYS = ("lw", "inner", "valley", "trim", "contrast", "pose", "fit_pose", "across", "look5b", "deep")   # generic_hands options
 # pass 5a (sheets in work/review/2026-11-30-a11-hands-pass5): the relaxed hand seen edge-on from the front camera was
 # the main loss (the four fingers stacked behind each other: rolls_<build>.png), then the half-orc's near-equal shadow
 # and lit levels and the inner lines that vanish at puppet size
 HAND_LOOK5 = dict(HAND_LOOK4, roll={"front_L": 45.0, "front_R": 30.0, "back_R": -60.0, "back_L": 60.0},
              inner=0.5, valley=0.015, contrast=0.12)
+# pass 5b (sheets in work/review/2026-11-30-a11-hands-pass5/poses): the poses relaxed_open / loose_fist, a roll per
+# view and hand chosen from sweep_<pose>_<build>.png, the toon's finger lines and shadow (hp.LOOK5B)
+HAND_LOOK5B_OPEN = dict(HAND_LOOK5, pose="relaxed_open", fit_pose="relaxed_open", look5b={}, valley=0.0, deep=True,
+                        variant={"halforc.male": "male.broad"}, across={"halforc.male": 1.12},
+                        roll={"front_L": 30.0, "front_R": 0.0, "back_R": -30.0, "back_L": 0.0})
+HAND_LOOK5B_FIST = dict(HAND_LOOK5B_OPEN, pose="loose_fist", fit_pose="relaxed",
+                        roll={"front_L": -30.0, "front_R": -30.0, "back_R": 60.0, "back_L": 30.0})
+
+
+def per_build(x, build):
+    """A look value that may be given per build ({"<build>": v, "*": default}); other values as they are."""
+    if isinstance(x, dict) and (build in x or "*" in x):
+        return x.get(build, x.get("*"))
+    return x
 
 
 def trim_lower(lower, line, trim=TRIM):
@@ -190,22 +215,28 @@ def keep_mask(lower, line):
 
 
 def generic_hands(B, raw, skin=True, wrist_blend=True, join=True, lw=HAND_LW, inner=hp.INNER_LW, valley=hp.VALLEY,
-                  trim=TRIM, contrast=0.0):
+                  trim=TRIM, contrast=0.0, pose="relaxed", fit_pose="relaxed", across=1.0, look5b=None, deep=False):
     """{view: dict(hands={part: rgba}, bands={part: band}, info={arm: ...})}: both hands of each view swapped for the
     relaxed generic hand, fitted to the template's wrist (hand_proto.fit) and toon-shaded.
     lw: the hand's line width x the arm's; inner, valley: hp.toon's inner-line width and groove lines; trim: TRIM;
-    contrast: pick_levels' min_contrast."""
+    contrast: pick_levels' min_contrast. Pass 5b: pose (the render drawn), fit_pose (the render the fit is made on:
+    "relaxed", or the pose itself), across (a palm wider than the fit by this, see hp.widen; dict per build allowed),
+    look5b (hp.toon's finger lines / shadow options, None = off)."""
     key = skin_key(B)
     res = {}
+    across = per_build(across, B["build"])
+    across = 1.0 if isinstance(across, dict) else across
     for v in hp.CAMS:
         hands, bands, info = {}, {}, {}
         for arm in ("armA", "armB"):
             m = hp.measure(B, v, arm)
             if skin:
-                m.update(skin_cols(B, v, arm, contrast))
+                m.update(skin_cols(B, v, arm, contrast, deep))
             m["lw"] = max(1.5, lw * m["lw"])
-            R = hp.passes(raw, f"{v}_relaxed_{m['side']}")
-            F = hp.fit(R, m)
+            R = hp.passes(raw, f"{v}_{pose}_{m['side']}")
+            F = hp.fit(R if fit_pose == pose else hp.passes(raw, f"{v}_{fit_pose}_{m['side']}"), m)
+            if across != 1.0:
+                hp.widen(F, across, 0.45 * m["own_l"])
             line = cut_line(B, v, arm) if join else None
             keep = None
             if line is not None:
@@ -213,7 +244,7 @@ def generic_hands(B, raw, skin=True, wrist_blend=True, join=True, lw=HAND_LW, in
                 hands[f"{arm}.lower"] = lower
                 keep = keep_mask(lower, line)
             L = hp.toon(B, v, arm, m, R, F, details=True, wrist_blend=wrist_blend, keep=keep, inner=inner,
-                        valley=valley)
+                        valley=valley, look5b=look5b)
             hands[f"{arm}.hand"] = L["hand"]
             if skin:
                 bands[f"{arm}.hand"] = band_of(L["hand"], key, sorted(set(m["levels"])), m["line"])
@@ -270,22 +301,24 @@ def save_gif(frames, path, duration=120):
     frames[0].save(path, save_all=True, append_images=frames[1:], duration=duration, loop=0)
 
 
-def walk_gifs(build, view, sets, out):
+def walk_gifs(build, view, sets, out, tag=""):
     """walk_<build>_<view>.gif (puppet size, rig px) and walk64_<build>_<view>.gif (the 64 px game size, shown 4x as
-    puppet.py's walk_4dir_64.gif), the part sets side by side. sets: [(label, frames)]."""
+    puppet.py's walk_4dir_64.gif), the part sets side by side. sets: [(label, frames)]. tag: after "walk" / "walk64"
+    in the names (pass 5b: "_<pose>")."""
     box = _bbox([f for _, fr in sets for f in fr])
     big, small = [], []
     for i in range(len(sets[0][1])):
         big.append(_row([pp.on_bg(fr[i]).crop(box) for _, fr in sets], [lab for lab, _ in sets]))
         small.append(_row([pp.on_bg(fr[i]).resize((64, 64), Image.BOX).resize((256, 256), Image.NEAREST)
                            for _, fr in sets], [lab for lab, _ in sets]))
-    save_gif(big, out / f"walk_{build}_{view}.gif")
-    save_gif(small, out / f"walk64_{build}_{view}.gif")
+    save_gif(big, out / f"walk{tag}_{build}_{view}.gif")
+    save_gif(small, out / f"walk64{tag}_{build}_{view}.gif")
     return big, small
 
 
-def frames_sheet(build, view, sets, rigB, out, half=40, z=3):
-    """frames_<build>_<view>.png: every walk frame, cropped round each hand (far, near) and enlarged, one row per set."""
+def frames_sheet(build, view, sets, rigB, out, half=40, z=3, tag=""):
+    """frames_<build>_<view>.png: every walk frame, cropped round each hand (far, near) and enlarged, one row per set.
+    tag: after "frames" in the name."""
     rows = []
     for arm, lab_arm in (("armA", "far"), ("armB", "near")):
         for lab, fr in sets:
@@ -301,7 +334,7 @@ def frames_sheet(build, view, sets, rigB, out, half=40, z=3):
     sh = Image.new("RGB", (w, sum(r.height for r in rows)), (250, 250, 250)); y = 0
     for r in rows:
         sh.paste(r, (0, y)); y += r.height
-    imageops.save(sh, out / f"frames_{build}_{view}.png")
+    imageops.save(sh, out / f"frames{tag}_{build}_{view}.png")
     return sh
 
 
@@ -342,10 +375,11 @@ def ramp_sheet(B, G, out):
     imageops.save(sh, out / f"ramp_{B['build']}.png")
 
 
-def run_walk(build, meta, out, look=None):
+def run_walk(build, meta, out, look=None, tag="", ramp=True):
     """The walk outputs of a build (own | generic) into `out`. look: the generic hand's settings (HAND_LOOK4 = pass 4,
-    the default; HAND_LOOK5): roll (relaxed_jobs), variant (None = pick_variant), and generic_hands' LOOK_KEYS.
-    (Not LOOK4: that name is the FLUX part's look per build.)"""
+    the default; HAND_LOOK5, HAND_LOOK5B_OPEN / _FIST): roll (relaxed_jobs; a dict per build allowed), variant (None =
+    pick_variant), and generic_hands' LOOK_KEYS. tag: in the walk / frames names. (Not LOOK4: that name is the FLUX
+    part's look per build.)"""
     look = dict(HAND_LOOK4, **(look or {}))
     B = hp.load(build, CIDS.get(build))
     var, vinfo = pick_variant(B, meta)
@@ -353,20 +387,22 @@ def run_walk(build, meta, out, look=None):
     want = want.get(build) if isinstance(want, dict) else want
     if want:
         var = vinfo["variant"] = want
-    raw = relaxed_raw(var, look.get("roll"))
+    roll = per_build(look.get("roll"), build)
+    raw = relaxed_raw(var, roll, look.get("pose", "relaxed"))
     G = generic_hands(B, raw, **{k: look[k] for k in LOOK_KEYS})
-    nums = dict(candidate=B["d"].name, **vinfo)
+    nums = dict(candidate=B["d"].name, roll=roll, **vinfo)
     for v in hp.CAMS:
         own = own_parts(B, v)
         gen = dict(own); gen.update(G[v]["hands"])
         fo, rigB = walk_frames(B, v, own)
         fg, _ = walk_frames(B, v, gen)
         sets = [("own hands", fo), (f"generic ({var})", fg)]
-        walk_gifs(build, v, sets, out)
-        frames_sheet(build, v, sets, rigB, out)
+        walk_gifs(build, v, sets, out, tag)
+        frames_sheet(build, v, sets, rigB, out, tag=tag)
         nums[v] = {arm: dict(levels=i["m"]["levels"], wrist=i["m"]["wrist"], own_l=i["m"]["own_l"],
                              sa=round(i["F"]["sa"], 4), sc=round(i["F"]["sc"], 4)) for arm, i in G[v]["info"].items()}
-    ramp_sheet(B, G, out)
+    if ramp:
+        ramp_sheet(B, G, out)
     print(f"[hands4] {build}: {var}", flush=True)
     return B, G, var, nums
 

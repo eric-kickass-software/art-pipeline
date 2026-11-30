@@ -20,6 +20,79 @@ def test_pick_levels_min_contrast():
     assert hw.pick_levels({2: 3100, 3: 6300}, 5, key, 0.12) == (2, 3, 3)    # no deeper used level: as before
 
 
+def test_pick_levels_deep():
+    """Pass 5b: the half-orc's level 1 under LEVEL_SHARE still serves as the deep shadow; a mostly shadowed arm on
+    level 1 moves lit up a level instead of shading in one tone. Without deep: as pass 5a."""
+    key = [(74, 89, 64), (86, 103, 74), (110, 136, 91), (118, 147, 97), (179, 204, 145)]
+    cnt = {0: 1, 1: 300, 2: 3100, 3: 6300}                                   # level 1 at 3 %: not "used"
+    assert hw.pick_levels(cnt, 5, key, 0.12) == (2, 3, 3)
+    assert hw.pick_levels(cnt, 5, key, 0.12, deep=True) == (1, 3, 3)
+    assert hw.pick_levels({1: 3372, 2: 1705, 3: 1797}, 5, key, 0.12) == (1, 1, 2)
+    assert hw.pick_levels({1: 3372, 2: 1705, 3: 1797}, 5, key, 0.12, deep=True) == (1, 2, 3)
+
+
+def test_new_poses_in_the_json_for_every_variant():
+    """Pass 5b: relaxed_open and loose_fist are plain rotations in hands_mpfb.json (shared by all 8 variants: the
+    renders take meta["poses"][pose] for any variant), for every finger bone, and their definitions are recorded."""
+    meta = hp.mpfb_meta()
+    assert len(meta["variants"]) == 8
+    bones = [b for f in meta["bones"].values() for b in f]
+    for p in ("relaxed_open", "loose_fist"):
+        assert set(bones) <= set(meta["poses"][p]), p
+        assert all(abs(np.linalg.norm(q) - 1) < 1e-4 for q in meta["poses"][p].values())
+        assert p in meta["pose_def"]
+    flex = lambda p, f: sum(fl for fl, _ in meta["pose_def"][p][f])
+    for f in ("index", "middle", "ring", "pinky"):
+        assert flex("relaxed_open", f) < flex("relaxed", f) < flex("loose_fist", f) < flex("fist", f)
+
+
+def test_relaxed_jobs_pose_renders_relaxed_too():
+    js = hw.relaxed_jobs({"front_L": 30}, "loose_fist")
+    names = {j["name"] for j in js}
+    assert "front_relaxed_L" in names and "front_loose_fist_L" in names and len(js) == 8
+    assert all(j["roll"] == 30 for j in js if j["name"].startswith("front_") and j["side"] == "L")
+    assert len(hw.relaxed_jobs()) == 4
+
+
+def test_looks_keep_passes_4_and_5a():
+    """HAND_LOOK4 / HAND_LOOK5 still give generic_hands the pass 4 / 5a options (the 5b keys off)."""
+    for look in (hw.HAND_LOOK4, hw.HAND_LOOK5):
+        assert look["pose"] == "relaxed" and look["fit_pose"] == "relaxed" and look["across"] == 1.0
+        assert look["look5b"] is None and look["deep"] is False
+    assert hw.HAND_LOOK5["valley"] == 0.015 and hw.HAND_LOOK5["roll"]["back_R"] == -60.0
+    assert hw.HAND_LOOK5B_OPEN["pose"] == "relaxed_open" and hw.HAND_LOOK5B_FIST["pose"] == "loose_fist"
+    assert hw.per_build({"halforc.male": "male.broad"}, "halforc.male") == "male.broad"
+    assert hw.per_build({"front_L": 30.0}, "halforc.male") == {"front_L": 30.0}       # a roll set, not per build
+
+
+def test_widen_grows_across_from_the_wrist():
+    F = dict(W=np.zeros(2), a=np.array([0.0, 1.0]), c=np.array([1.0, 0.0]), end=np.zeros(2), t=np.array([0.0, 1.0]),
+             n=np.array([-1.0, 0.0]), sa=1.0, sc=1.0)
+    p = np.array([[10.0, 0.0], [10.0, 50.0], [10.0, 100.0]])
+    q0 = hp.to_canvas(F, p)
+    hp.widen(F, 1.2, 50.0)
+    q1 = hp.to_canvas(F, p)
+    assert np.allclose(q1[0], q0[0]) and np.isclose(abs(q1[2][0]), 12.0) and np.isclose(abs(q1[1][0]), 12.0)
+    assert np.allclose(hp.from_canvas(F, q1), p)
+
+
+def test_notch_lines_run_up_the_finger_gaps():
+    """Three fingers hanging from a palm, with gaps at the tips: one line per gap, running toward the wrist (-t)."""
+    S = hp.SS
+    h, w = 60 * S, 40 * S
+    H = np.zeros((h, w), bool)
+    H[: 30 * S, 4 * S: 34 * S] = True                                        # the palm
+    for x0 in (4, 15, 26):
+        H[30 * S: 55 * S, x0 * S: (x0 + 8) * S] = True                       # fingers, 3 px gaps
+    gy = (np.arange(h)[:, None] + 0.5) / S * np.ones((1, w))
+    m = dict(own_l=55.0)
+    segs = hp.notch_lines(H, gy, np.array([0.0, 1.0]), m, dict(hp.LOOK5B))
+    assert len(segs) == 2
+    for p0, p1, p2, d in segs:
+        assert d[1] < -0.9 and p1[1] < p0[1] and p2[1] < p1[1]
+        assert abs(p1[1] / S - hp.LOOK5B["knuckle"] * 55) < 2
+
+
 def test_relaxed_jobs_roll_per_view_and_side():
     js = {j["name"]: j["roll"] for j in hw.relaxed_jobs({"front_L": 45, "back_R": -60})}
     assert js["front_relaxed_L"] == 45 and js["back_relaxed_R"] == -60 and js["front_relaxed_R"] == 0

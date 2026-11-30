@@ -243,16 +243,33 @@ def fit(relaxed, m):
     return dict(W=W, a=a, c=c, end=end, t=t, n=_perp(t), sa=sa, sc=sc, reach=reach, stub_w=stub_w)
 
 
+def widen(F, k, span):
+    """Pass 5b: the across scale grows from 1 at the wrist to k at `span` canvas px up the hand and stays there
+    (a wider palm on the same wrist). In place; returns F."""
+    F["wide"] = (float(k), float(span))
+    return F
+
+
+def _across(F, along):
+    """The across factor at canvas distance `along` past the wrist (1 without widen)."""
+    if "wide" not in F:
+        return 1.0
+    k, span = F["wide"]
+    return 1.0 + (k - 1.0) * np.clip(along / span, 0.0, 1.0)
+
+
 def to_canvas(F, p):
     p = np.asarray(p, float) - F["W"]
-    return F["end"] + np.outer(p @ F["a"], F["t"]) * F["sa"] + np.outer(p @ F["c"], F["n"]) * F["sc"] \
-        if p.ndim == 2 else F["end"] + (p @ F["a"]) * F["sa"] * F["t"] + (p @ F["c"]) * F["sc"] * F["n"]
+    al = (p @ F["a"]) * F["sa"]
+    ac = (p @ F["c"]) * F["sc"] * _across(F, al)
+    return F["end"] + np.outer(al, F["t"]) + np.outer(ac, F["n"]) if p.ndim == 2 else F["end"] + al * F["t"] + ac * F["n"]
 
 
 def from_canvas(F, q):
     """Canvas px (N, 2) -> render px (N, 2)."""
     q = np.asarray(q, float) - F["end"]
-    return F["W"] + np.outer((q @ F["t"]) / F["sa"], F["a"]) + np.outer((q @ F["n"]) / F["sc"], F["c"])
+    al = q @ F["t"]
+    return F["W"] + np.outer(al / F["sa"], F["a"]) + np.outer((q @ F["n"]) / (F["sc"] * _across(F, al)), F["c"])
 
 
 # ----------------------------------------------------------------------------- toon
@@ -397,14 +414,160 @@ def _wrist_blend(img, H, fore, gx, gy, along, F, m, cols):
 
 INNER_LW = 0.3          # the inner (depth step, crease) lines' width x the silhouette line's
 VALLEY = 0.0            # groove lines between fingers off (pass 5 turns them on through toon(valley=...))
+# pass 5b: the drawn-hand look (toon(look5b=...)); widths in paint px (the puppet shows half: 2 paint px = 1 puppet px)
+LOOK5B = dict(gap_px=6.0,       # gaps between the fingers up to this wide are closed (close_gaps)
+              notch_px=16.0,    # notches between the fingertips up to this wide start a finger line (notch_lines)
+              fing_px=2.0,      # the finger separation lines' width
+              fing_mix=0.8,     # their colour: shadow -> line
+              knuckle=0.42,     # they run up to this x own_l past the wrist (the knuckles) ...
+              tendon=0.16,      # ... and on toward the wrist this x own_l, half as wide and lighter (tendons)
+              tendon_mix=0.45,
+              far_px=4.0,       # a shadow band this wide along each finger line, on the shadowed finger's side
+              shade_th=0.22)    # lit where N . LIGHT > this (toon: 0.08): the fingers' sides and tips go to shadow
 
 
-def toon(B, view, arm, m, R, F, cols=None, details=True, wrist_blend=False, keep=None, inner=INNER_LW, valley=VALLEY):
+def _smear(mask, dx, dy, n):
+    """mask OR its copies shifted 1..n px along (dx, dy) (unit vector)."""
+    out = mask.copy()
+    for s in range(1, int(n) + 1):
+        out |= np.roll(np.roll(mask, int(round(dy * s)), 0), int(round(dx * s)), 1)
+    return out
+
+
+def _fill_from(vals, have, want, iters):
+    """vals at `want` pixels copied from the nearest `have` pixel (4-neighbour growth, `iters` steps). In place."""
+    have = have.copy()
+    for _ in range(int(iters)):
+        todo = want & ~have
+        if not todo.any():
+            break
+        for ax, sgn in ((0, 1), (0, -1), (1, 1), (1, -1)):
+            src = np.roll(have, sgn, ax) & todo & ~have
+            vals[src] = np.roll(vals, sgn, ax)[src]
+            have |= src
+    return vals
+
+
+def _closing(mask, r):
+    """A morphological closing by about r px, padded so the image edge does not close onto the shape."""
+    p = int(np.ceil(r)) + 2
+    big = np.pad(mask, p)
+    return _ero(_dil(big, r), r)[p:-p, p:-p]
+
+
+def close_gaps(H, NH, ZH, along, F, m, L):
+    """Pass 5b: the gaps between the fingers closed (a 2D closing of the mask past the knuckles, `gap_px` paint px),
+    so the fingers lie together as drawn fingers do, separated by a line and a shadow plane rather than by gaps (the
+    MakeHuman fingers are round and stand apart, more so on the chunky variants). The filled pixels take the normal and
+    depth of the nearest hand pixel. Returns (H, N, Z, gap)."""
+    r = L["gap_px"] * SS / 2
+    if r <= 0:
+        return H, NH, ZH, np.zeros_like(H)
+    gap = _closing(H, r) & ~H & (along > (L["knuckle"] - 0.08) * m["own_l"])
+    H2 = H | gap
+    N2, Z2 = NH.copy(), np.where(H, ZH, 0.0)
+    _fill_from(N2, H, gap, 2 * r + 2)
+    _fill_from(Z2, H, gap, 2 * r + 2)
+    return H2, N2, Z2, gap
+
+
+def _look5b(img, H, NH, ZH, along, F, m, cols, L, gap=None):
+    """Pass 5b details on a toon image (in place, SS grid): a deeper shadow on the fingers' sides and tips, finger
+    separation lines past the knuckles wide enough to survive the puppet's half size, thin tendon lines running on a
+    short way up the back of the hand, and a shadow band along each line's side away from the light."""
+    lit, sh, line = (np.array(cols[k], np.float32) for k in ("lit", "shadow", "line"))
+    d = NH @ (LIGHT / np.linalg.norm(LIGHT))
+    isline = (np.abs(img[..., :3] - line).sum(-1) < 1) & H
+    body = H & ~isline
+    # 1. the deeper toon threshold (only lit pixels go to shadow; highlights and details stay)
+    islit = (np.abs(img[..., :3] - lit).sum(-1) < 1) & body
+    img[islit & (d <= L["shade_th"]), :3] = sh
+    if gap is not None and gap.any():
+        img[gap & body, :3] = sh                            # the closed gap: the next finger's side, in shadow
+    # 2. finger lines: from each notch between the fingertips (a wider closing of the silhouette) on up the finger gap
+    # to the knuckles, then thinner and lighter up the back of the hand (tendons)
+    kn = L["knuckle"] * m["own_l"]
+    t = np.array(F["t"], float)
+    lxy = _unit([LIGHT[0], -LIGHT[1]])                     # toward the light, image axes (y down)
+    w = L["fing_px"] * SS
+    segs = notch_lines(H, along, t, m, L)
+    fl = np.zeros_like(H); tl = np.zeros_like(H); band = np.zeros_like(H)
+    for (p0, p1, p2, dirn) in segs:
+        fl |= _segment(H.shape, p0, p1)
+        tl |= _segment(H.shape, p1, p2)
+        side = _perp(dirn)
+        side = side if side @ lxy > 0 else -side           # the shadowed finger side lies toward the light of the line
+        band |= _smear(_segment(H.shape, p0, p1), side[0], side[1], L["far_px"] * SS)
+    lines = _dil(fl, max(0.0, w / 2 - 0.5)) & body
+    tl = _dil(tl, max(0.0, w / 4 - 0.5)) & body & ~lines
+    band &= body & ~lines
+    img[band, :3] = sh
+    img[tl, :3] = img[tl, :3] * (1 - L["tendon_mix"]) + (sh * 0.4 + line * 0.6) * L["tendon_mix"]
+    img[lines, :3] = sh * (1 - L["fing_mix"]) + line * L["fing_mix"]
+    return segs
+
+
+def _segment(shape, p, q):
+    """A 1 px line from p to q (SS grid px, (x, y)) as a bool mask."""
+    out = np.zeros(shape, bool)
+    n = int(np.ceil(np.linalg.norm(np.subtract(q, p)))) + 1
+    xs = np.round(np.linspace(p[0], q[0], n)).astype(int); ys = np.round(np.linspace(p[1], q[1], n)).astype(int)
+    ok = (xs >= 0) & (ys >= 0) & (xs < shape[1]) & (ys < shape[0])
+    out[ys[ok], xs[ok]] = True
+    return out
+
+
+def _components(mask):
+    """4-connected components of a (small) bool mask: a list of (N, 2) arrays of (x, y)."""
+    left = set(map(tuple, np.argwhere(mask)[:, ::-1].tolist()))
+    comps = []
+    while left:
+        stack = [left.pop()]; comp = []
+        while stack:
+            x, y = stack.pop(); comp.append((x, y))
+            for nb in ((x + 1, y), (x - 1, y), (x, y + 1), (x, y - 1)):
+                if nb in left:
+                    left.remove(nb); stack.append(nb)
+        comps.append(np.array(comp, float))
+    return comps
+
+
+def notch_lines(H, along, t, m, L):
+    """The finger separation lines (SS grid px): [(p0, p1, p2, dirn)]: from the notch's mouth p0 through its apex to
+    the knuckles p1, then on (the tendon) to p2. A notch is a part of a closing of the silhouette (notch_px wide) past
+    the knuckles that opens toward the fingertips (its apex toward the wrist); the thumb's crotch is too far back or
+    opens sideways."""
+    k = SS
+    small = H[::k, ::k]
+    r = L["notch_px"] / 2
+    notch = _closing(small, r) & ~small
+    al = along[::k, ::k]
+    kn = L["knuckle"] * m["own_l"]
+    out = []
+    for c in _components(notch & (al > kn - 0.1 * m["own_l"])):
+        if len(c) < 3:
+            continue
+        a = al[c[:, 1].astype(int), c[:, 0].astype(int)]
+        apex = c[np.argmin(a)]; cen = c.mean(0)
+        dirn = _unit(apex - cen)
+        if np.linalg.norm(apex - cen) < 1.0 or dirn @ (-t) < 0.55:
+            continue
+        a0 = a.min()
+        s1 = max(0.0, (a0 - kn) / max(0.3, -(dirn @ t)))
+        s2 = s1 + L["tendon"] * m["own_l"]
+        to_ss = lambda p: (np.asarray(p) + 0.5) * k - 0.5
+        out.append((to_ss(cen), to_ss(apex + dirn * s1), to_ss(apex + dirn * s2), dirn))
+    return out
+
+
+def toon(B, view, arm, m, R, F, cols=None, details=True, wrist_blend=False, keep=None, inner=INNER_LW, valley=VALLEY,
+         look5b=None):
     """One hand's layers on the paint canvas (RGBA uint8 each): hand (whole), and for a grip: under, weapon, fingers
     (draw under < weapon < fingers; fingers = the hand minus where it is behind the weapon).
     keep (pass 4): a canvas bool mask of where the hand may show (the hand side of the forearm's cut, and under the
     forearm); the stub is then shaded longer and clipped after shading, so it has no outline across its end.
-    inner: the inner lines' width x the silhouette's; valley: the groove-line threshold (0 = off, see `valleys`)."""
+    inner: the inner lines' width x the silhouette's; valley: the groove-line threshold (0 = off, see `valleys`).
+    look5b (pass 5b): None = off, else LOOK5B overrides ({} = LOOK5B): close_gaps before shading, _look5b after."""
     cols = cols or m
     res = R["info"]["res"]
     masks = [R["hand"][0]] + ([R["cyl"][0]] if "cyl" in R else [])
@@ -423,7 +586,16 @@ def toon(B, view, arm, m, R, F, cols=None, details=True, wrist_blend=False, keep
     D = K = None
     if details and "d" in R:
         D, K = _sample(F, box, [R["d"], R["k"]], res)
+    L5 = None
+    if look5b is not None and look5b is not False:
+        L5 = dict(LOOK5B, **look5b) if isinstance(look5b, dict) else LOOK5B
+        H, NH, ZH, gap = close_gaps(H, NH, ZH, along, F, m, L5)
+        if D is not None:
+            for arr in (D, K):
+                _fill_from(arr, H & ~gap, gap, 2 * L5["gap_px"] * SS)
     layers = {"hand": _shade(H, NH, ZH, cols, lw_ss, in_ss, D=D, K=K, valley=valley)}
+    if L5 is not None:
+        _look5b(layers["hand"], H, NH, ZH, along, F, m, cols, L5, gap)
     if wrist_blend:
         _wrist_blend(layers["hand"], H, B["parts"][view].get(f"{arm}.lower"), gx, gy, along, F, m, cols)
     if keep is not None:

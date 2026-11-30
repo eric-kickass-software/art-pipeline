@@ -64,7 +64,17 @@ POSE_DEF = {
     "fist":    {"index": [(88, 0), (100, 0), (60, 0)], "middle": [(90, 0), (102, 0), (60, 0)],
                 "ring": [(92, 0), (102, 0), (58, 0)], "pinky": [(94, 0), (100, 0), (56, 0)],
                 "thumb": [(30, -30), (40, 0), (40, 0)]},
+    # pass 5b (A11.16): poses that read as a drawn hand at puppet size. relaxed_open: the fingers nearly straight and
+    # together (a fan of a degree or two), the thumb out from the index so it shows in the silhouette; loose_fist:
+    # half closed, the thumb along the index's side (the row of knuckles and the thumb show)
+    "relaxed_open": {"index": [(10, -5), (16, 0), (8, 0)], "middle": [(11, 0), (17, 0), (8, 0)],
+                     "ring": [(12, 4), (18, 0), (9, 0)], "pinky": [(14, 8), (20, 0), (10, 0)],
+                     "thumb": [(14, 22), (10, 0), (12, 0)]},
+    "loose_fist": {"index": [(58, 0), (72, 0), (38, 0)], "middle": [(60, 0), (75, 0), (40, 0)],
+                   "ring": [(62, 0), (77, 0), (40, 0)], "pinky": [(64, 0), (78, 0), (42, 0)],
+                   "thumb": [(22, -10), (20, 0), (18, 0)]},
 }
+SIMPLE_POSES = ("relaxed", "relaxed_open", "loose_fist")    # plain rotations (no solver), rewritten by --poses-only
 GRIP = dict(r=0.075, axis=(1.0, 0.0, 0.22), length=1.7, gap=0.01)   # model space (u, v, w), u toward the thumb
 
 # Pass 3: grip types from reference (work/review/2026-11-30-a11-hands-grips/grip_notes.md). Per type:
@@ -692,9 +702,10 @@ def solve_grips(rigs, radii="all", types=None):
     return out
 
 
-def poses_only(blend, js, radii, only=None, types=None):
+def poses_only(blend, js, radii, only=None, types=None, grips=True):
     """Re-solve the poses on the hands already in the .blend (no MPFB needed); rewrites the json's pose data.
-    only / types (comma lists): re-solve the grips of just those variants / types, keeping the json's others."""
+    only / types (comma lists): re-solve the grips of just those variants / types, keeping the json's others.
+    grips False (--grips 0): only the plain SIMPLE_POSES, the fist and grips kept as they are (seconds, not minutes)."""
     meta = json.load(open(js, encoding="utf-8"))
     for ob in list(bpy.data.objects):
         bpy.data.objects.remove(ob)
@@ -714,7 +725,15 @@ def poses_only(blend, js, radii, only=None, types=None):
     rad = {n: bone_radius(human, rig, n) for f in FINGERS for n in BONES[f]}
     # fist and relaxed refined: the fist's thumb by the new solver (pad over the index / middle fingers' middle bones)
     poses = dict(meta["poses"])
-    poses["relaxed"] = quats(rig, POSE_DEF["relaxed"])
+    for p in SIMPLE_POSES:
+        poses[p] = quats(rig, POSE_DEF[p])
+        meta["pose_def"][p] = POSE_DEF[p]
+    if not grips:
+        meta["poses"] = poses
+        apply(rig, {})
+        json.dump(meta, open(js, "w"), indent=1)
+        print(f"[poses] wrote {', '.join(SIMPLE_POSES)} to {js}", flush=True)
+        return
     Qf = {k: v for k, v in quats(rig, POSE_DEF["fist"]).items() if not k.startswith("thumb")}
     ft = solve_thumb2(rig, Qf, rad, None, "wrap")
     poses["fist"] = Qf
@@ -743,7 +762,7 @@ def main():
     out = a.get("out", os.path.join(os.path.dirname(os.path.abspath(__file__)), "assets"))
     if a.get("poses-only"):
         poses_only(os.path.join(out, "hands_mpfb.blend"), os.path.join(out, "hands_mpfb.json"),
-                   a.get("radii", "all"), a.get("variants"), a.get("types"))
+                   a.get("radii", "all"), a.get("variants"), a.get("types"), a.get("grips", "1") != "0")
         return
     only = a.get("only")
     os.makedirs(out, exist_ok=True)
