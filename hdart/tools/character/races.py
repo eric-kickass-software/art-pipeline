@@ -12,6 +12,7 @@ kind "race".
 
     races_doc / save_races, race_needs / race_prompt, gen_race, approve_race, race_state, lineup, archive_base, ramp_preview
     looks / look_reference / gen_lineup   the figure styles, a look's Limner portrait, one job per race x gender x look
+    clean_figure   a bald twin of a figure front (FLUX edit, FIGURE_CLEAN) as a new candidate, figure-checked (job "race_clean")
     back_from_front(front_img, seed)   the older double-sided card: the back repainted from the mirrored front
 """
 import base64
@@ -51,6 +52,10 @@ FIGURE_BACK = ("Show this exact character from behind: a three-quarter back view
                "30 degrees from the body with white space between arm and torso, legs apart at shoulder width), the same "
                "body, skin and underwear seen from behind. Same art style, same colours, same size and position in the "
                "frame, plain white background, nothing beneath the feet.")
+# A clean twin (clean_figure): the FLUX edit that takes hair off a figure front the figure check flagged.
+FIGURE_CLEAN = ("The same character, completely bald, no hair or ponytail, nothing else changed: the same face, ears, "
+                "pose, body, skin, underwear, art style, colours, size and position in the frame, plain white background.")
+CLEAN_TRIES = 3   # seeds clean_figure tries before it gives up on a twin that passes the figure check
 RACE_TAIL = ("Same pixel art style, same colours, same size and position in the frame, plain white background, "
              "nothing beneath the feet.")
 
@@ -243,6 +248,45 @@ def gen_race(race, sex, facing, n=4, seed=1, look=""):
     return cands
 
 
+def clean_figure(build, file, seed=1, tries=CLEAN_TRIES) -> dict:
+    """Queue job: a bald twin of a male / female figure front: a FLUX edit of `file` (FIGURE_CLEAN), saved as a new
+    front candidate of the same build (the original and the approval stay as they are). Each twin gets the figure check;
+    one that still has hair is archived and the next seed tried, up to `tries`; when none passes, the last one stays a
+    candidate with its failing verdict. Meta: `from` (= file), `seed`, the original's `look` / `ref`, and `clean`
+    {of, check {flag, note, hair, other}, tries}. Returns {file (the twin), passed, tried [{seed, file, flag, note}]}."""
+    race, _, sex = build.partition(".")
+    if sex not in FIGURE_SEXES:
+        raise ValueError(f"A clean twin is for a male or female figure ('<race>.male' / '<race>.female'), not {build!r}.")
+    d = ws.load_state()["builds"].get(build, {}).get("front") or {}
+    if file not in d.get("candidates", []) or not (ws.ai_dir() / file).exists():
+        raise ValueError(f"{file!r} isn't a {build} front candidate.")
+    orig = d.get("meta", {}).get(file, {})
+    out = ws.candidates_dir() / race / sex
+    out.mkdir(parents=True, exist_ok=True)
+    name = comfy.upload(ws.ai_dir() / file)
+    look = orig.get("look", ""); tried = []; keep = m = None
+    for k in range(max(1, int(tries))):
+        sd = seed + k
+        nodes = comfy.build_edit(name, FIGURE_CLEAN, seed=sd, lora_strength=0.0, prefix=f"hdart/race_{race}_{sex}_clean")
+        dst = out / f"front_{look + '_' if look else ''}clean_s{sd}_{int(time.time())}.png"
+        _square(comfy.image(nodes).convert("RGB"), FIG).save(dst)
+        chk = figure_check.check(dst)
+        r_ = ws.rel(dst)
+        tried.append({"seed": sd, "file": r_, "flag": chk["flag"], "note": chk["note"]})
+        if keep:   # the one before failed and a newer one exists: it goes to the archive (nothing is deleted)
+            store.archive(ws.ai_dir() / keep, config.archive_dir() / "workshop" / keep)
+        keep = r_
+        m = {"from": file, "seed": sd, **{x: orig[x] for x in ("look", "ref") if x in orig},
+             "clean": {"of": file, "check": {x: chk[x] for x in ("flag", "note", "hair", "other")}, "tries": k + 1}}
+        if not chk["flag"]:
+            break
+    with ws.edit_state() as s:   # merge: approvals may have happened while ComfyUI ran
+        f = s["builds"][build].setdefault("front", {})
+        f["candidates"] = [keep] + [c for c in f.get("candidates", []) if c != keep]
+        f.setdefault("meta", {})[keep] = m
+    return {"file": keep, "passed": not m["clean"]["check"]["flag"], "tried": tried}
+
+
 def approve_race(build, facing, file):
     """Approve one race mannequin or figure image. A new front invalidates that build's back."""
     with ws.edit_state() as s:
@@ -274,7 +318,8 @@ def race_state(race):
             row[f] = {"candidates": d.get("candidates", []), "approved": d.get("approved"), "ready": ready,
                       "prompt": race_prompt(race, sex, f, doc),
                       "mode": "edit" if (f == "back" or (sex == "unisex" and doc["races"][race].get("from"))) else "txt2img",
-                      "stale": {c: bool(meta.get(c, {}).get("from")) and meta[c]["from"] != src for c in d.get("candidates", [])}}
+                      "stale": {c: bool(meta.get(c, {}).get("from")) and meta[c]["from"] != src
+                                and not meta[c].get("clean") for c in d.get("candidates", [])}}   # a twin is made from its own figure
         out["builds"][sex] = row
     pal = palette.palettes_doc()
     out["ramps"] = {n: e for n, e in pal["groups"].get("skin", {}).items() if race in e.get("races", [])}
@@ -311,7 +356,8 @@ def lineup() -> dict:
                 meta = d.get("meta", {})
                 cells[f"{sex}.{f}"] = {"candidates": cands, "approved": d.get("approved"), "ready": ready,
                                        "boxes": {c: figure_box(ws.ai_dir() / c) for c in cands},
-                                       "looks": {c: meta.get(c, {}).get("look", "") for c in cands}}
+                                       "looks": {c: meta.get(c, {}).get("look", "") for c in cands},
+                                       "twins": {c: meta[c]["clean"]["of"] for c in cands if meta.get(c, {}).get("clean")}}
         rows.append({"race": rid, "name": r.get("name", rid), "height": float(r.get("height", 1.0)), "cells": cells})
     _lineup_checks(rows)
     return {"races": rows, "sexes": list(FIGURE_SEXES), "facings": ["front", "back"],
@@ -493,3 +539,8 @@ def back_from_front(front_img, seed, lora=0.8, what="", denoise=BACK_DENOISE):
 @jobs.kind("race")
 def _job_race(a):
     return gen_race(a["race"], a["sex"], a["facing"], int(a.get("n", 4)), int(a.get("seed", 1)), a.get("look") or "")
+
+
+@jobs.kind("race_clean")
+def _job_race_clean(a):
+    return clean_figure(a["build"], a["file"], int(a.get("seed", 1)), int(a.get("tries", CLEAN_TRIES)))

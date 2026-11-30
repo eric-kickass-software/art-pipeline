@@ -115,6 +115,39 @@ FakeComfy.image = staticmethod(lambda nodes: Image.new("RGB", (1024, 1024), "whi
 bad = races.races_doc(); bad["looks"]["Bad Id"] = {"text": "x"}
 assert "Look ids" in err(races.save_races, bad)
 
+# a clean (bald) twin of a figure front: a FLUX edit of it as a new candidate of the same cell, the original and the
+# approval untouched; a twin the figure check still flags is archived and the next seed tried, up to `tries`
+ef = races.gen_race("elf", "female", "front", 1, seed=7, look="semireal")[0]
+races.approve_race("elf.female", "front", ef)
+real_check = races.figure_check.check; verdicts = [True, False]   # the first twin still has hair, the second is clean
+races.figure_check.check = lambda p: (lambda f: {"flag": f, "note": "hair: 1 blob" if f else "clean", "hair": 0.03 * f,
+                                                  "other": 0.0, "hair_px": 0, "other_px": 0, "blobs": []})(verdicts.pop(0))
+n0 = len(calls)
+cl = races.clean_figure("elf.female", ef, seed=4)
+races.figure_check.check = real_check
+edits = [c_ for c_ in calls[n0:] if c_[0] == "edit"]
+assert len(edits) == 2 and edits[0][1] == Path(ef).name and edits[0][2] == races.FIGURE_CLEAN
+assert cl["passed"] and [t["seed"] for t in cl["tried"]] == [4, 5] and cl["tried"][0]["flag"] and not cl["tried"][1]["flag"]
+f_ = ws.load_state()["builds"]["elf.female"]["front"]
+assert f_["approved"] == ef and f_["candidates"][0] == cl["file"] and ef in f_["candidates"] and (ws.ai_dir() / ef).exists()
+assert cl["tried"][0]["file"] not in f_["candidates"] and not (ws.ai_dir() / cl["tried"][0]["file"]).exists()   # archived
+from hdart.core import config as config_
+assert (config_.archive_dir() / "workshop" / cl["tried"][0]["file"]).exists()
+assert Image.open(ws.ai_dir() / cl["file"]).size == (races.FIG, races.FIG) and "_semireal_clean_s5_" in cl["file"]
+assert f_["meta"][cl["file"]] == {"from": ef, "seed": 5, "look": "semireal", "clean": {
+    "of": ef, "check": {"flag": False, "note": "clean", "hair": 0.0, "other": 0.0}, "tries": 2}}
+assert f_["meta"][ef] == {"from": None, "seed": 7, "look": "semireal"}
+assert races.race_state("elf")["builds"]["female"]["front"]["stale"][cl["file"]] is False   # made from its own figure
+cell_ = {r["race"]: r for r in races.lineup()["races"]}["elf"]["cells"]["female.front"]
+assert cell_["twins"] == {cl["file"]: ef} and cell_["looks"][cl["file"]] == "semireal" and cell_["approved"] == ef
+verdicts = [True, True]; races.figure_check.check = lambda p: {"flag": verdicts.pop(0), "note": "hair", "hair": 0.03, "other": 0.0}
+bad_ = races.clean_figure("elf.female", ef, seed=8, tries=2)   # none passes: the last twin stays, with its verdict
+races.figure_check.check = real_check
+assert not bad_["passed"] and len(bad_["tried"]) == 2 and bad_["file"] == bad_["tried"][-1]["file"]
+assert ws.load_state()["builds"]["elf.female"]["front"]["meta"][bad_["file"]]["clean"]["check"]["flag"] is True
+assert "male or female" in err(races.clean_figure, "human.unisex", c[0])
+assert "isn't a" in err(races.clean_figure, "elf.female", "candidates/elf/female/nope.png")
+
 # elf unisex = edit of the human unisex
 e = races.gen_race("elf", "unisex", "front", 1)
 assert calls[-1][0] == "edit" and calls[-1][1] == Path(c[0]).name and "pointed elf ears" in calls[-1][2]

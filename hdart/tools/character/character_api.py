@@ -166,6 +166,27 @@ def generate_lineup(looks: list = None, n: int = 2, seed: int = 1, missing: bool
     return {"jobs": _races().gen_lineup(looks, n, seed, missing)}
 
 
+@ops.op("character.clean_figure", queues="race_clean")
+def clean_figure(build: str, file: str, seed: int = 1, tries: int = 3) -> dict:
+    """Queue a bald twin of a male / female figure front: a FLUX edit ("the same character, completely bald, no hair
+    or ponytail, nothing else changed") saved as a new front candidate of the same build; the original and the approval
+    stay. The twin gets the figure check; one that still has hair is archived and the next seed tried. Its meta
+    (workshop.json) has `from`, the original's look and `clean` {of, check, tries}; the job's result says which seeds
+    were tried and whether one passed. Returns {"job": id}.
+
+    Args:
+        build: a male or female build, e.g. "elf.female"
+        file: the front candidate to clean: its path under sprites/ai/ (character.lineup lists them; the "hair" badge
+            marks the flagged ones)
+        tries: how many seeds to try for a twin that passes the figure check
+    """
+    race, sex = _sex(build)
+    if sex not in ("male", "female"):
+        raise ops.OpError(f"build {build!r}: a clean twin is for a male or female figure")
+    a = {"build": build, "file": file, "seed": seed, "tries": tries}
+    return {"job": jobs.enqueue("race_clean", a, f"{race} · {sex} · front · bald twin")["id"]}
+
+
 @ops.op("character.approve_mannequin")
 def approve_mannequin(build: str, facing: str, file: str, auto_back: bool = True, n: int = 3) -> dict:
     """Approve a mannequin candidate. A new front drops the back's approval and (auto_back) queues n back views
