@@ -73,7 +73,50 @@ for tail in (False, True):
     f = pc.fit_view(spec["views"]["front"], pt.render(spec, "front", S), fg)["torso"]; Vf = spec["views"]["front"]
     fits[tail] = {k: f.to_art(complex(*(rig.joint(Vf, k) * S))) for k in ("neck", "pelvis", "armA.pivot", "armB.pivot", "legA.pivot", "legB.pivot")}
 miss = {k: round(abs(fits[True][k] - fits[False][k]), 1) for k in fits[True]}
-assert all(v <= 12 for v in miss.values()), miss
+# the tail hides armB's armpit: that shoulder is the other one mirrored about the spine (a guess its arm's fit may move)
+assert all(v <= (30 if k == "armB.pivot" else 12) for k, v in miss.items()), miss
+
+
+# ---- the torso's rig is measured, not stretched from the template (an anime body: wide shoulders, narrow waist, unlike
+# the chibi template): each shoulder pivot in its shoulder ball, each hip pivot on the crease from the crotch to the
+# outer hip point
+def anime(N=1152):
+    """(image, {"balls": [left, right] ball centres, "r": ball radius}) of a drawn wide-shouldered, narrow-waisted body."""
+    from PIL import ImageDraw
+    im = Image.new("L", (N, N), 0); d = ImageDraw.Draw(im); cx = 576; r = 42; balls = [complex(cx - 120, 385), complex(cx + 120, 385)]
+    d.ellipse([cx - 60, 200, cx + 60, 320], fill=255); d.rectangle([cx - 20, 300, cx + 20, 350], fill=255)   # head, neck
+    d.polygon([(cx - 95, 345), (cx + 95, 345), (cx + 110, 400), (cx + 62, 520), (cx + 95, 620), (cx + 95, 650),
+               (cx - 95, 650), (cx - 95, 620), (cx - 62, 520), (cx - 110, 400)], fill=255)                      # torso
+    for s, b in zip((-1, 1), balls):
+        d.ellipse([b.real - r, b.imag - r, b.real + r, b.imag + r], fill=255)                                     # shoulder
+        u = complex(0.64 * s, 0.77); e = b + 330 * u; n = 30 * u * 1j
+        d.polygon([(z.real, z.imag) for z in (b + n, e + n, e - n, b - n)], fill=255)                            # arm
+        d.ellipse([e.real - 30, e.imag - 30, e.real + 30, e.imag + 30], fill=255)
+        d.rectangle([cx + min(s * 10, s * 95), 640, cx + max(s * 10, s * 95), 1060], fill=255)                   # leg
+    m = np.asarray(im) > 127; art = np.full((N, N, 3), 255, np.uint8); art[m] = (230, 190, 170)
+    art[m & ~imageops.erode_cross(m, 3)] = (30, 30, 30)
+    return Image.fromarray(art), {"balls": balls, "r": r}
+
+
+img_a, truth = anime(); ca = pc.cut_view(spec, "front", img_a)
+assert pc.rebuilt_error(ca) == 0
+ys, xs = np.nonzero(np.asarray(img_a.convert("L")) < 250); box = pc.figure_box(pt.render(spec, "front", S), ca.V["order"])
+k = (box[3] - box[1]) / (ys.max() + 1 - ys.min()); w = round((xs.max() + 1 - xs.min()) * k)
+placed = lambda z: complex(round((box[0] + box[2]) / 2 - w / 2) + (z.real - xs.min()) * k, box[3] - round((ys.max() + 1 - ys.min()) * k) + (z.imag - ys.min()) * k)
+lma = pc.landmarks(ca.body); Ja = lambda n: complex(*(rig.joint(ca.V, n) * S))
+arms_ = sorted(("armA", "armB"), key=lambda a: Ja(f"{a}.pivot").real); legs_ = sorted(("legA", "legB"), key=lambda a: Ja(f"{a}.pivot").real)
+assert all(lma["armpits"]) and all(lma["shoulders"]) and all(lma["hips"]), lma
+for s, a in enumerate(arms_):
+    p, top, pit = Ja(f"{a}.pivot"), complex(*lma["shoulders"][s]), complex(*lma["armpits"][s])
+    assert pit.imag - p.imag >= (pit.imag - top.imag) / 3 and ca.body[int(p.imag), int(p.real)], (a, p, top, pit)
+    assert abs(p - placed(truth["balls"][s])) < 0.6 * truth["r"] * k, (a, p, placed(truth["balls"][s]))   # in the ball
+    assert ca.fits["torso"].how[f"{a}.pivot"] == "measured"
+for s, l in enumerate(legs_):
+    q, h, p = complex(*lma["crotch"]), complex(*lma["hips"][s]), Ja(f"{l}.pivot"); u = (h - q) / abs(h - q)
+    assert abs(((p - q) * np.conj(u)).imag) <= 2 and 0.2 < ((p - q) * np.conj(u)).real / abs(h - q) < 0.8, (l, p, q, h)
+assert abs(Ja("neck").imag - lma["neck"][1]) <= 1 and abs(Ja("crotch") - complex(*lma["crotch"])) <= 1
+torso_a = ca.shapes["torso"][0][..., 3] > 127; wy = int(lma["waist"][0][1])   # the outline follows the narrow waist
+assert abs(np.ptp(np.nonzero(torso_a[wy])[0]) - (lma["waist"][1][0] - lma["waist"][0][0])) < 12, (np.ptp(np.nonzero(torso_a[wy])[0]), lma["waist"])
 
 # ---- one view: nothing is lost, every pixel has one owner, hidden ends only under parts drawn later
 img, V0 = figure("front")

@@ -79,6 +79,33 @@ def _rebuilt(c: pc.Cut) -> Image.Image:
     return Image.fromarray(im)
 
 
+def rig_check(c: pc.Cut, lm: dict) -> dict:
+    """Where the torso's joints sit against the figure's anatomy (the A11.13 check), per side [left, right] in the image:
+    a shoulder pivot's `up` (how far above the armpit, in shoulder-top-to-armpit distances: in the ball from 1/3 up),
+    `out` (px beside the armpit's column, + away from the spine) and `inside` (on the body); a hip pivot's `off` (px off
+    the crease from the crotch to the outer hip point) and `t` (0 at the crotch, 1 at the hip point). None where the
+    figure doesn't show the landmark."""
+    J = lambda n: rig.joint(c.V, n) * rig.S; body = c.body if c.body is not None else c.fg; out = {"shoulders": [], "hips": []}
+    for kind, pre, lm_k in (("shoulders", "arm", "armpits"), ("hips", "leg", None)):
+        ks = sorted((k for k in c.V["joints"] if k.startswith(pre)), key=lambda k: c.V["joints"][k]["pivot"][0])
+        for side, k in enumerate(ks):
+            p = J(f"{k}.pivot"); r = None
+            if kind == "shoulders":
+                s, a = (lm.get("shoulders") or [None, None])[side], (lm.get("armpits") or [None, None])[side]
+                if s and a and a[1] > s[1]:
+                    H, W = body.shape; x, y = int(round(p[0])), int(round(p[1]))
+                    r = {"up": round((a[1] - p[1]) / (a[1] - s[1]), 2), "out": round(float((p[0] - a[0]) * (1 if side else -1)), 1),
+                         "inside": bool(0 <= x < W and 0 <= y < H and body[y, x])}
+            else:
+                cr, h = lm.get("crotch"), (lm.get("hips") or [None, None])[side]
+                if cr and h:
+                    q, z = complex(*cr), complex(*h) - complex(*cr); t = ((complex(*p) - q) * np.conj(z)).real / max(abs(z) ** 2, 1e-9)
+                    d = abs(complex(*p) - (q + np.clip(t, 0, 1) * z))
+                    r = {"off": round(float(d), 1), "t": round(float(t), 2)}
+            out[kind].append(r)
+    return out
+
+
 def _tile(im: Image.Image, box, label: str) -> Image.Image:
     im = im.convert("RGB").crop(box); im.thumbnail((TILE, TILE))
     t = Image.new("RGB", (TILE, TILE + 18), "white"); t.paste(im, ((TILE - im.width) // 2, 18))
@@ -103,7 +130,10 @@ def bench_view(spec: dict, view: str, img: Image.Image, height: float = 1.0, lab
              _tile(_rebuilt(c), box, f"rebuilt (red = lost {pc.rebuilt_error(c):.3f})"
                    + (f", border off joint: {worst} {miss[worst]:.0f} px" if worst else ""))]
     scores = {"scores": c.scores, "low": low, "rebuilt_error": round(pc.rebuilt_error(c), 4), "joint_miss": jm,
-              "landmarks": lm,
+              "landmarks": lm, "rig": rig_check(c, lm),
+              "rig_from": getattr(c.fits["torso"], "how", {}),   # per torso joint: measured, (top) mirrored or fit
+              "joints": {k: [round(float(v), 1) for v in rig.joint(c.V, k) * rig.S]
+                         for k in ["neck", "pelvis", "crotch"] + [f"{l}.pivot" for l in sorted({n.split(".")[0] for n in c.V["limbs"]})]},
               "figure_check": {k: v for k, v in c.extras.items() if k != "blobs"},
               "seconds": round(secs, 1),
               "fits": {n: {"s_len": round(f.s_len, 2), "s_wid": round(f.s_wid, 2)} for n, f in c.fits.items()}}
