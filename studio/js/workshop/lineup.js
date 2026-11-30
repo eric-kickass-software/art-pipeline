@@ -5,6 +5,8 @@
 // A "hair" badge marks a figure the figure check found hair on (cell `checks`, tooltip = what was found); a front cell's
 // `pair` note says when its approved front has hair and its approved back doesn't. "Clean" on a flagged front queues a
 // bald twin of it (op character.clean_figure), which arrives as a new candidate; cell `twins` {twin: original}.
+// "Turn legs" on an approved front whose back is approved queues op character.turn_legs (new front and back candidates
+// with the legs turned to the view); a "legs" tag marks those twins (cell `legs` {twin: original}).
 import { get, post } from "../api.js";
 // <imports>
 import { $, esc, guard, img, jobs, queue } from "./common.js";
@@ -78,7 +80,12 @@ function cellHtml(r, sex, facing) {
   const more = c.ready === true ? `<button data-lumore ${d} title="Queue more candidates for this cell">＋ more</button>` : "";
   const twin = Object.keys(c.twins || {}).some(t => c.twins[t] === file);   // a bald twin of this figure exists already
   const clean = chk && chk.flag && facing === "front" ? `<button data-luclean ${d} title="${esc("Queue a bald twin of this figure (a FLUX edit: the hair off, nothing else changed) as a new candidate; this one stays." + (twin ? " It has a twin already." : ""))}">Clean${twin ? " again" : ""}</button>` : "";
-  return `<td><div class="lucell">${stage}${tag}${pair}${nav}<div class="row" style="gap:4px;margin:4px 0 0;justify-content:center">${more}${clean}</div></div></td>`;
+  // Turn legs: on the approved front of a pair whose back is approved too (op character.turn_legs, job race_legs)
+  const bc = r.cells[`${sex}.back`], hasLegs = Object.values(c.legs || {}).includes(file);
+  const legs = facing === "front" && on && bc.approved ? `<button data-lulegs ${d} title="${esc("Turn the legs to the view (knees and feet pointing down-left, each leg keeping its length): makes new fronts and new backs from this approved pair, as new candidates; nothing is replaced. Run it before the joint check." + (hasLegs ? " This figure has legs twins already." : ""))}">Turn legs</button>` : "";
+  const legsOf = file && (c.legs || {})[file];   // this candidate is a legs twin
+  const ltag = legsOf ? `<b class="lubadge lulegs" title="${esc("Legs turned, made from " + legsOf.split("/").pop() + ". Approve it, then its back" + (facing === "front" ? " (the approved back stays approved; saved joints carry over)." : "."))}">legs</b>` : "";
+  return `<td><div class="lucell">${stage.replace("<i></i></div>", `${ltag}<i></i></div>`)}${tag}${pair}${nav}<div class="row" style="gap:4px;margin:4px 0 0;justify-content:center">${more}${clean}${legs}</div></div></td>`;
 }
 function renderLineup() {
   const a = document.activeElement;
@@ -111,6 +118,10 @@ function renderLineup() {
     const { r, sex, key } = cell(b);   // the twin shows up as a new candidate when the job is done (the refresh below)
     await post("character.clean_figure", { build: `${r.race}.${sex}`, file: LU.shown[key] });
     $("luStatus").textContent = ` queued a bald twin of ${r.race} · ${sex} · front`; LU.busy = true; }));
+  document.querySelectorAll("[data-lulegs]").forEach(b => b.onclick = guard(async () => {
+    const { r, sex } = cell(b);   // the twins arrive as new candidates; the job's message says what was made
+    const { job } = await post("character.turn_legs", { build: `${r.race}.${sex}` });
+    LU.legsJob = job; $("luStatus").textContent = ` turning the legs of ${r.race} · ${sex} (front, then back)…`; LU.busy = true; }));
   document.querySelectorAll("[data-lurace]").forEach(b => b.onclick = () => {
     RC.race = b.dataset.lurace; document.querySelector('.tab[data-t="races"]').click(); });
   document.querySelectorAll("[data-luh]").forEach(inp => inp.onchange = guard(async () => {
@@ -123,6 +134,11 @@ document.querySelector('.tab[data-t="lineup"]').addEventListener("click", guard(
 setInterval(() => {   // refresh while figure jobs run, and once more when the queue goes idle
   if (!LU.inited || !document.querySelector('.tab[data-t="lineup"]').classList.contains("on")) return;
   const busy = jobs.some(j => j.status === "running" || j.status === "queued");
+  const lj = LU.legsJob && jobs.find(j => j.id === LU.legsJob);   // Turn legs: its result's message (or error) when done
+  if (lj && ["done", "failed", "cancelled"].includes(lj.status)) {
+    $("luStatus").textContent = " " + (lj.status === "done" ? ((lj.result || {}).message || "legs turned") : `turn legs ${lj.status}${lj.error ? ": " + lj.error : ""}`);
+    LU.legsJob = null;
+  }
   if (busy || LU.busy) loadLineup().catch(() => {});
   LU.busy = busy;
 }, 4000);

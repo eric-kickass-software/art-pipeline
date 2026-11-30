@@ -211,6 +211,7 @@ table.board tr.slot td { color:var(--accent); font-size:11px; text-transform:upp
 .lucell button { padding:2px 8px; font-size:12px; width:auto; }
 .lubadge { position:absolute; top:6px; right:6px; padding:1px 7px; border-radius:9px; font-size:11px; font-weight:600;
   background:var(--warn); color:#2a1d00; cursor:help; z-index:1; }
+.lubadge.lulegs { top:auto; bottom:6px; background:var(--accent, #6aa9ff); color:#06223f; }   /* a legs twin (Turn legs) */
 .lupair { text-align:center; margin-top:3px; color:var(--warn); max-width:220px; margin-left:auto; margin-right:auto; }
 /* the joint check (Race tab, js/workshop/joints.js): a full-window panel over the tab */
 .jc { position:fixed; inset:0; z-index:30; background:var(--bg); display:flex; flex-direction:column; }

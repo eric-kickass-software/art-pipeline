@@ -13,6 +13,7 @@ kind "race".
     races_doc / save_races, race_needs / race_prompt, gen_race, approve_race, race_state, lineup, archive_base, ramp_preview
     looks / look_reference / gen_lineup   the figure styles, a look's Limner portrait, one job per race x gender x look
     clean_figure   a bald twin of a figure front (FLUX edit, FIGURE_CLEAN) as a new candidate, figure-checked (job "race_clean")
+    legs_twin_of   a legs twin (figure_legs.turn_legs) of the approved figure: approving it keeps the pair approved
     back_from_front(front_img, seed)   the older double-sided card: the back repainted from the mirrored front
 """
 import base64
@@ -287,14 +288,24 @@ def clean_figure(build, file, seed=1, tries=CLEAN_TRIES) -> dict:
     return {"file": keep, "passed": not m["clean"]["check"]["flag"], "tried": tried}
 
 
+def legs_twin_of(s: dict, build: str, facing: str, file: str) -> str | None:
+    """The figure `file` is a legs twin of (figure_legs.turn_legs: meta `legs.of`) when that figure is the one approved
+    in its cell now, else None: approving such a twin keeps the character, only its legs are turned."""
+    d = s["builds"].get(build, {}).get(facing) or {}
+    of = (d.get("meta", {}).get(file, {}).get("legs") or {}).get("of")
+    return of if of and of == d.get("approved") else None
+
+
 def approve_race(build, facing, file):
-    """Approve one race mannequin or figure image. A new front invalidates that build's back."""
+    """Approve one race mannequin or figure image. A new front invalidates that build's back, except a legs twin of the
+    approved front (legs_twin_of): the same character with other legs, so the back stays approved."""
     with ws.edit_state() as s:
         b = s["builds"][build]
         if b.setdefault(facing, {}).get("approved") == file:
             return b
+        twin = legs_twin_of(s, build, facing, file)
         b[facing]["approved"] = file
-        if facing == "front":
+        if facing == "front" and not twin:
             b.setdefault("back", {}).pop("approved", None)
     return b
 
@@ -319,7 +330,8 @@ def race_state(race):
                       "prompt": race_prompt(race, sex, f, doc),
                       "mode": "edit" if (f == "back" or (sex == "unisex" and doc["races"][race].get("from"))) else "txt2img",
                       "stale": {c: bool(meta.get(c, {}).get("from")) and meta[c]["from"] != src
-                                and not meta[c].get("clean") for c in d.get("candidates", [])}}   # a twin is made from its own figure
+                                and not meta[c].get("clean") and not meta[c].get("legs")
+                                for c in d.get("candidates", [])}}   # a twin is made from its own figure
         out["builds"][sex] = row
     pal = palette.palettes_doc()
     out["ramps"] = {n: e for n, e in pal["groups"].get("skin", {}).items() if race in e.get("races", [])}
@@ -339,7 +351,8 @@ def figure_box(path) -> list:
 def lineup() -> dict:
     """The lineup: every race x male / female x front / back figure, for judging the style and the body shapes across
     the whole cast before anything is cut. Per cell: its candidates (newest first), the approved one, each one's figure
-    box in the image and (fronts) its look ("" = the Race tab's wording), and whether it can be generated yet; per race
+    box in the image and (fronts) its look ("" = the Race tab's wording), the bald twins (`twins`: twin -> original)
+    and the legs twins (`legs`: twin -> original, figure_legs.turn_legs), and whether it can be generated yet; per race
     its `height` (1 = the Template figure's height). `looks`: the looks a front can be made in, [{id, name}]."""
     doc = races_doc(); s = ws.load_state(); rows = []
     for rid, r in doc["races"].items():
@@ -357,7 +370,8 @@ def lineup() -> dict:
                 cells[f"{sex}.{f}"] = {"candidates": cands, "approved": d.get("approved"), "ready": ready,
                                        "boxes": {c: figure_box(ws.ai_dir() / c) for c in cands},
                                        "looks": {c: meta.get(c, {}).get("look", "") for c in cands},
-                                       "twins": {c: meta[c]["clean"]["of"] for c in cands if meta.get(c, {}).get("clean")}}
+                                       "twins": {c: meta[c]["clean"]["of"] for c in cands if meta.get(c, {}).get("clean")},
+                                       "legs": {c: meta[c]["legs"]["of"] for c in cands if meta.get(c, {}).get("legs")}}
         rows.append({"race": rid, "name": r.get("name", rid), "height": float(r.get("height", 1.0)), "cells": cells})
     _lineup_checks(rows)
     return {"races": rows, "sexes": list(FIGURE_SEXES), "facings": ["front", "back"],
