@@ -36,20 +36,36 @@ def cache_dir():
     return config.ROOT / "work" / "cache" / "a11_hands4"
 
 
+def by_hand(x, view, side):
+    """A look value that may differ for the near and far hand ({"near": a, "far": b}, pass 5c; NEAR_SIDE says which
+    side is near per view); other values as they are."""
+    if isinstance(x, dict) and set(x) == {"near", "far"}:
+        return x["near" if side == hp.NEAR_SIDE[view] else "far"]
+    return x
+
+
+def pose_tag(pose):
+    """The pose part of a render folder's name ("" for relaxed; pass 5c: near-<a>_far-<b> for a pose per hand)."""
+    if isinstance(pose, dict):
+        return f"_near-{pose['near']}_far-{pose['far']}"
+    return "" if pose == "relaxed" else f"_{pose}"
+
+
 def relaxed_jobs(roll=None, pose="relaxed"):
     """The relaxed renders, both views and sides; roll: {"<view>_<side>": forearm roll (deg, hand_model roll_pitch)},
     missing = 0 (pass 4: no roll). pose (pass 5b): another plain pose of hands_mpfb.json (relaxed_open, loose_fist),
-    rendered beside the relaxed one (generic_hands may fit on the relaxed render)."""
+    rendered beside the relaxed one (generic_hands may fit on the relaxed render); pass 5c: {"near": a, "far": b}, a
+    pose per hand (by_hand)."""
     roll = roll or {}
     return [dict(name=f"{v}_{p}_{s}", pose=p, side=s, az=hp.CAMS[v][0], el=hp.CAMS[v][1],
                  roll=float(roll.get(f"{v}_{s}", 0.0)))
-            for p in dict.fromkeys(("relaxed", pose)) for v in hp.CAMS for s in "LR"]
+            for v in hp.CAMS for s in "LR" for p in dict.fromkeys(("relaxed", by_hand(pose, v, s)))]
 
 
 def relaxed_raw(var, roll=None, pose="relaxed"):
     """The relaxed (+ `pose`) renders of a variant (cached; one folder per roll set and pose)."""
     roll = {k: r for k, r in (roll or {}).items() if r}
-    tag = var + ("" if pose == "relaxed" else f"_{pose}") + "".join(f"_{k}{int(r)}" for k, r in sorted(roll.items()))
+    tag = var + pose_tag(pose) + "".join(f"_{k}{int(r)}" for k, r in sorted(roll.items()))
     raw = cache_dir() / "mpfb" / tag
     hp.render_passes(raw, jobs=relaxed_jobs(roll, pose), model="mpfb", variant=var, handle=hp.GRIP_MODE)
     return raw
@@ -193,6 +209,12 @@ HAND_LOOK5B_OPEN = dict(HAND_LOOK5, pose="relaxed_open", fit_pose="relaxed_open"
                         roll={"front_L": 30.0, "front_R": 0.0, "back_R": -30.0, "back_L": 0.0})
 HAND_LOOK5B_FIST = dict(HAND_LOOK5B_OPEN, pose="loose_fist", fit_pose="relaxed",
                         roll={"front_L": -30.0, "front_R": -30.0, "back_R": 60.0, "back_L": 30.0})
+# pass 5c (work/review/2026-11-30-a11-hands-pass5/final): the near hand open, the far hand a loose fist (as the figures'
+# own far hands), each with its 5b roll (the near / far roll keys don't overlap); blunt fingertips and line widths that
+# scale with the hand (hp.LOOK5C)
+HAND_LOOK5C = dict(HAND_LOOK5B_OPEN, pose={"near": "relaxed_open", "far": "loose_fist"},
+                   fit_pose={"near": "relaxed_open", "far": "relaxed"}, look5b=dict(hp.LOOK5C),
+                   roll={"front_L": 30.0, "back_R": -30.0, "front_R": -30.0, "back_L": 30.0})
 
 
 def per_build(x, build):
@@ -221,7 +243,8 @@ def generic_hands(B, raw, skin=True, wrist_blend=True, join=True, lw=HAND_LW, in
     lw: the hand's line width x the arm's; inner, valley: hp.toon's inner-line width and groove lines; trim: TRIM;
     contrast: pick_levels' min_contrast. Pass 5b: pose (the render drawn), fit_pose (the render the fit is made on:
     "relaxed", or the pose itself), across (a palm wider than the fit by this, see hp.widen; dict per build allowed),
-    look5b (hp.toon's finger lines / shadow options, None = off)."""
+    look5b (hp.toon's finger lines / shadow options, None = off). Pass 5c: pose and fit_pose may be {"near", "far"}
+    (by_hand), a pose per hand."""
     key = skin_key(B)
     res = {}
     across = per_build(across, B["build"])
@@ -233,8 +256,10 @@ def generic_hands(B, raw, skin=True, wrist_blend=True, join=True, lw=HAND_LW, in
             if skin:
                 m.update(skin_cols(B, v, arm, contrast, deep))
             m["lw"] = max(1.5, lw * m["lw"])
-            R = hp.passes(raw, f"{v}_{pose}_{m['side']}")
-            F = hp.fit(R if fit_pose == pose else hp.passes(raw, f"{v}_{fit_pose}_{m['side']}"), m)
+            p, fp = by_hand(pose, v, m["side"]), by_hand(fit_pose, v, m["side"])
+            m["pose"] = p
+            R = hp.passes(raw, f"{v}_{p}_{m['side']}")
+            F = hp.fit(R if fp == p else hp.passes(raw, f"{v}_{fp}_{m['side']}"), m)
             if across != 1.0:
                 hp.widen(F, across, 0.45 * m["own_l"])
             line = cut_line(B, v, arm) if join else None

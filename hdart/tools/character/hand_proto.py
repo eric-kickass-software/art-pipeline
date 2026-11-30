@@ -423,7 +423,23 @@ LOOK5B = dict(gap_px=6.0,       # gaps between the fingers up to this wide are c
               tendon=0.16,      # ... and on toward the wrist this x own_l, half as wide and lighter (tendons)
               tendon_mix=0.45,
               far_px=4.0,       # a shadow band this wide along each finger line, on the shadowed finger's side
-              shade_th=0.22)    # lit where N . LIGHT > this (toon: 0.08): the fingers' sides and tips go to shadow
+              shade_th=0.22,    # lit where N . LIGHT > this (toon: 0.08): the fingers' sides and tips go to shadow
+              tip_line=0.0,     # pass 5c, 0 = off (5b: line and band start at the notch's mouth, over the fingertips):
+              tip_band=0.0,     # the finger line starts this far past the notch's apex, the shadow band this far
+                                # (tapering in over as much again), so the rounded fingertips keep their shape
+              fing_ref=0.0)     # pass 5c, 0 = off: the finger width (wrist / 4, paint px) the widths above are made
+                                # for; thinner hands get the finger lines, band and inner lines thinner (never thicker)
+# pass 5c: blunt fingertips (lines and band stop short of the tips) and lines that scale with the hand (elf.female's
+# slender hand had a dark wedge of lines at 1x)
+LOOK5C = dict(tip_line=4.0, tip_band=5.0, fing_ref=14.0)
+
+
+def line_scale(m, L):
+    """The width factor of the finger lines / band / inner lines for a hand (pass 5c, LOOK5B fing_ref): finger width
+    (m["wrist"] / 4) over fing_ref, in [0.5, 1]; 1 when fing_ref is 0."""
+    if not L or not L.get("fing_ref"):
+        return 1.0
+    return float(np.clip(m["wrist"] / 4.0 / L["fing_ref"], 0.5, 1.0))
 
 
 def _smear(mask, dx, dy, n):
@@ -489,15 +505,27 @@ def _look5b(img, H, NH, ZH, along, F, m, cols, L, gap=None):
     kn = L["knuckle"] * m["own_l"]
     t = np.array(F["t"], float)
     lxy = _unit([LIGHT[0], -LIGHT[1]])                     # toward the light, image axes (y down)
-    w = L["fing_px"] * SS
-    segs = notch_lines(H, along, t, m, L)
+    sc = line_scale(m, L)
+    w = L["fing_px"] * SS * sc
+    far = L["far_px"] * SS * sc
+    segs = notch_lines(H, along, t, m, L, with_apex=True)
     fl = np.zeros_like(H); tl = np.zeros_like(H); band = np.zeros_like(H)
-    for (p0, p1, p2, dirn) in segs:
-        fl |= _segment(H.shape, p0, p1)
+    for (p0, p1, p2, dirn, apex) in segs:
+        d_ss = np.array(dirn) * SS                          # one paint px along the line, SS grid
+        reach = np.linalg.norm(np.subtract(p1, apex)) / SS  # apex -> knuckles, paint px
+        l0 = apex + d_ss * min(L["tip_line"], reach) if L.get("tip_line") else p0
+        fl |= _segment(H.shape, l0, p1)
         tl |= _segment(H.shape, p1, p2)
         side = _perp(dirn)
         side = side if side @ lxy > 0 else -side           # the shadowed finger side lies toward the light of the line
-        band |= _smear(_segment(H.shape, p0, p1), side[0], side[1], L["far_px"] * SS)
+        if L.get("tip_band"):
+            b0 = min(L["tip_band"], reach); b1 = min(2 * L["tip_band"], reach)
+            for i in range(1, 4):                            # tapering in from b0 to b1, then full width
+                q = apex + d_ss * (b0 + (b1 - b0) * (i - 1) / 3)
+                band |= _smear(_segment(H.shape, q, apex + d_ss * b1), side[0], side[1], far * i / 3)
+            band |= _smear(_segment(H.shape, apex + d_ss * b1, p1), side[0], side[1], far)
+        else:
+            band |= _smear(_segment(H.shape, p0, p1), side[0], side[1], far)
     lines = _dil(fl, max(0.0, w / 2 - 0.5)) & body
     tl = _dil(tl, max(0.0, w / 4 - 0.5)) & body & ~lines
     band &= body & ~lines
@@ -532,11 +560,11 @@ def _components(mask):
     return comps
 
 
-def notch_lines(H, along, t, m, L):
+def notch_lines(H, along, t, m, L, with_apex=False):
     """The finger separation lines (SS grid px): [(p0, p1, p2, dirn)]: from the notch's mouth p0 through its apex to
     the knuckles p1, then on (the tendon) to p2. A notch is a part of a closing of the silhouette (notch_px wide) past
     the knuckles that opens toward the fingertips (its apex toward the wrist); the thumb's crotch is too far back or
-    opens sideways."""
+    opens sideways. with_apex (pass 5c): each tuple gets the apex (SS grid px) as a fifth item."""
     k = SS
     small = H[::k, ::k]
     r = L["notch_px"] / 2
@@ -556,7 +584,7 @@ def notch_lines(H, along, t, m, L):
         s1 = max(0.0, (a0 - kn) / max(0.3, -(dirn @ t)))
         s2 = s1 + L["tendon"] * m["own_l"]
         to_ss = lambda p: (np.asarray(p) + 0.5) * k - 0.5
-        out.append((to_ss(cen), to_ss(apex + dirn * s1), to_ss(apex + dirn * s2), dirn))
+        out.append((to_ss(cen), to_ss(apex + dirn * s1), to_ss(apex + dirn * s2), dirn) + ((to_ss(apex),) if with_apex else ()))
     return out
 
 
@@ -593,6 +621,7 @@ def toon(B, view, arm, m, R, F, cols=None, details=True, wrist_blend=False, keep
         if D is not None:
             for arr in (D, K):
                 _fill_from(arr, H & ~gap, gap, 2 * L5["gap_px"] * SS)
+        in_ss = max(1.5, in_ss * line_scale(m, L5))         # pass 5c: thinner inner lines on a thinner hand
     layers = {"hand": _shade(H, NH, ZH, cols, lw_ss, in_ss, D=D, K=K, valley=valley)}
     if L5 is not None:
         _look5b(layers["hand"], H, NH, ZH, along, F, m, cols, L5, gap)

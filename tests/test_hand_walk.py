@@ -93,6 +93,26 @@ def test_notch_lines_run_up_the_finger_gaps():
         assert abs(p1[1] / S - hp.LOOK5B["knuckle"] * 55) < 2
 
 
+def test_mixed_look_gives_each_arm_its_pose():
+    """HAND_LOOK5C: the near hand (NEAR_SIDE) open, the far hand a loose fist, each with its 5b roll; the renders hold
+    only the pose each side needs (+ relaxed for the fit)."""
+    L = hw.HAND_LOOK5C
+    for v in hp.CAMS:
+        for arm in ("armA", "armB"):
+            s = hp.side_of(v, arm)
+            near = s == hp.NEAR_SIDE[v]
+            assert hw.by_hand(L["pose"], v, s) == ("relaxed_open" if near else "loose_fist")
+            assert hw.by_hand(L["fit_pose"], v, s) == ("relaxed_open" if near else "relaxed")
+            src = hw.HAND_LOOK5B_OPEN if near else hw.HAND_LOOK5B_FIST
+            assert L["roll"][f"{v}_{s}"] == src["roll"][f"{v}_{s}"]
+    names = {j["name"] for j in hw.relaxed_jobs(L["roll"], L["pose"])}
+    assert "front_relaxed_open_L" in names and "front_loose_fist_R" in names and "front_loose_fist_L" not in names
+    assert hw.pose_tag(L["pose"]) == "_near-relaxed_open_far-loose_fist" and hw.pose_tag("loose_fist") == "_loose_fist"
+    assert hw.by_hand("relaxed", "front", "L") == "relaxed"
+    assert hp.line_scale(dict(wrist=36.0), dict(hp.LOOK5B, **hp.LOOK5C)) < 0.7
+    assert hp.line_scale(dict(wrist=36.0), hp.LOOK5B) == 1.0
+
+
 def test_relaxed_jobs_roll_per_view_and_side():
     js = {j["name"]: j["roll"] for j in hw.relaxed_jobs({"front_L": 45, "back_R": -60})}
     assert js["front_relaxed_L"] == 45 and js["back_relaxed_R"] == -60 and js["front_relaxed_R"] == 0
