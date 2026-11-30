@@ -17,7 +17,12 @@ Everything comes from the candidate's own `template.json` (per limb pivot, mid, 
 `Puppet.render(T, bend)` poses a view with any pose table (`puppet.pose`, `flex_pose`, `hard_pose`); `bend=False` is
 today's stiff walk preview pixel for pixel. `bend_preview(build, cid, view, clip)` writes the Studio's stiff | bending
 gif (cached under <data>/work/cache/bend_preview/<build>/<cid>/, keyed by the part images and this code).
-The bench (`bend_bench.py`) writes review gifs and the strip-vs-dense numbers."""
+The bench (`bend_bench.py`) writes review gifs and the strip-vs-dense numbers.
+
+Pinned (pass 3, `pinned=True`: a third panel): `PinnedLimb` keeps each limb's top with the torso in its rest pose
+(`pin_weight`, dials in PIN) and turns the rest about the pivot by a weighted angle; its mesh (`pin_strip_mesh`) has
+sections square to the upper bone near the pivot and three vertices per section. The "raise" clip lifts both arms
+sideways to 120 degrees and the near thigh forward to 60. Review: work/review/2026-11-30-a11-bend-pinned."""
 import hashlib
 import math
 from pathlib import Path
@@ -34,9 +39,19 @@ LIMBS = ("armA", "armB", "legA", "legB")
 SEGS = ("upper", "lower")
 BONES = ("torso", "upper", "lower")   # weight columns
 FRAMES = 8
-CLIPS = ("walk", "flex")
+CLIPS = ("walk", "flex", "raise")
 INNER, OUTER = 0.4, 1.2  # the blend zone's width on the inside / outside of the fold, x blend (A11.15 pass 2)
 FOLD_TOP = "upper"        # which bone's triangles win where the bent limb overlaps itself
+# The pinned panel (A11.15 pass 3): the top of each limb stays with the torso in its rest pose and the limb turns away
+# from it over a zone below the pivot (`pin_weight`). pin: the torso's share at the pivot; reach: how far the zone
+# runs down the bone, in pivot radii; side: "turn" (the zone narrower, inner x reach, on the side the limb turns
+# toward and wider, outer x reach, on the stretched side), "body" (narrow on the armpit / crotch side) or None;
+# fall: how much of the pin is let go at 120 degrees; grow: how much longer the zone gets per 90 degrees; mode:
+# "angle" (the limb's top turns about the pivot by a weighted angle: the radius holds, so a far raise doesn't smear)
+# or "linear" (plain blend of the positions, like the old soft root); patch: the radius (x the disc's R) of the
+# torso's own pixels around the pivot that the limb carries over the stiff torso (0 = limb pixels only).
+PIN = dict(pin=1.0, reach=1.0, side="body", inner=0.4, outer=1.2, fall=0.7, fall_from=45.0, grow=0.0, mode="angle",
+           patch=0.0)
 
 
 def hard_alpha(rgba):
@@ -237,6 +252,181 @@ class Limb:
         raster(canvas, self.img, self.V, self.deform(X, W), self.T, rank)
 
 
+# ----------------------------------------------------------------------------- the pinned limb (A11.15 pass 3)
+
+def wrap(a):
+    return (a + math.pi) % (2 * math.pi) - math.pi
+
+
+def pin_weight(Vt, ch, hw, angle, pin=1.0, reach=1.0, side=None, inner=1.0, outer=1.0, fall=0.0, grow=0.0,
+               body=None, fall_from=45.0, **_):
+    """The torso's share g per rest-pose vertex: `pin` at and above the pivot, fading to 0 at `reach` pivot radii down
+    the upper bone (each scaled by the pose: `angle` = the upper's turn against the torso, radians). With a side rule
+    the zone is inner x reach wide on the inside (the side the limb turns toward for "turn", the side facing `body`,
+    the torso's centre, for "body") and outer x reach on the other side, interpolated across the limb's width hw.
+    `fall` of the pin is let go between `fall_from` and 120 degrees (a walk's swing keeps the whole pin)."""
+    P0, d0 = ch["P"][0], ch["d"][0]
+    q = Vt - P0
+    s0 = q @ d0
+    a = abs(angle)
+    a0 = math.radians(fall_from)
+    p = pin * (1 - fall * smooth((a - a0) / max(2 * math.pi / 3 - a0, 1e-3)))
+    r = reach * ch["R"] * (1 + grow * min(a, math.pi) / (math.pi / 2))
+    sg = 0
+    r90 = np.array([-d0[1], d0[0]])
+    if side == "turn" and a > 1e-3:
+        sg = 1 if angle > 0 else -1          # rotating by +a turns d0 toward r90 (y down)
+    elif side == "body" and body is not None:
+        sg = 1 if (np.asarray(body) - P0) @ r90 > 0 else -1
+    if sg:
+        t = np.clip(sg * (q @ r90) / hw, -1, 1) * 0.5 + 0.5          # 1 = inside
+        r = r * (outer + (inner - outer) * t)
+    return p * (1 - smooth(s0 / np.maximum(r, 1e-3)))
+
+
+def pin_strip_mesh(al, ch, w, z1, sections=8, stiff=6, across=3, pin_sections=6, margin=1.5):
+    """A strip whose top `z1` px below the pivot is cut by sections square to the upper bone (`pin_sections` of them,
+    from the limb's top), the rest by the elbow strip's sections (parallel to the joint plane); `across` vertices per
+    section so a weight can change across the limb's width."""
+    P0, P1, d0, n = ch["P"][0], ch["P"][1], ch["d"][0], ch["n"]
+    ys, xs = np.nonzero(al)
+    pts = np.stack([xs + 0.5, ys + 0.5], 1)
+    s0 = (pts - P0) @ d0
+    s = (pts - P1) @ n
+    hw = float(np.abs((pts - P0) @ np.array([-d0[1], d0[0]])).max())
+    tilt = math.acos(float(np.clip(d0 @ n, -1, 1)))
+    gap = hw * math.tan(tilt) + 2.0
+    S = strip_sections(s.min() - margin, s.max() + margin, w, sections, stiff)
+    z1 = min(z1, float((P1 - P0) @ d0) - w / 2 - gap)          # stay above the elbow's zone
+    top = np.linspace(s0.min() - margin, max(z1, s0.min() + 1), pin_sections)
+    s_z1 = float((P0 + top[-1] * d0 - P1) @ n)
+    S = S[S > s_z1 + gap]
+    C = [P0 + t * d0 for t in top] + [P1 + v * n for v in S]
+    N = [d0] * len(top) + [n] * len(S)
+    C, N = np.array(C), np.array(N)
+    D = np.einsum("pk,sk->sp", pts, N) - (C * N).sum(1)[:, None]      # (sections, pixels) signed distances
+    ns = len(C); nb = ns - 1
+    lo, hi = np.full(ns, np.inf), np.full(ns, -np.inf)
+    perp = np.stack([-N[:, 1], N[:, 0]], 1)
+    U = np.einsum("pk,sk->sp", pts, perp) - (C * perp).sum(1)[:, None]
+    for k in (-1, 0, 1):
+        bb = np.clip((D + k * 0.75 >= 0).sum(0) - 1, 0, nb - 1)        # the band each pixel (nudged) falls in
+        for side_ in (0, 1):                                            # a band's pixels bound both its sections
+            si = bb + side_
+            np.minimum.at(lo, si, U[si, np.arange(len(pts))]); np.maximum.at(hi, si, U[si, np.arange(len(pts))])
+    empty = ~np.isfinite(lo)
+    lo[empty], hi[empty] = -hw, hw
+    lo -= margin; hi += margin
+    f = np.linspace(0, 1, across)
+    V = (C[:, None] + (lo[:, None] + f[None] * (hi - lo)[:, None])[..., None] * perp[:, None]).reshape(-1, 2)
+    T = []
+    for i in range(nb):
+        for j in range(across - 1):
+            a, b, c, e = i * across + j, i * across + j + 1, (i + 1) * across + j, (i + 1) * across + j + 1
+            T += [(a, b, c), (b, e, c)]
+    return V, np.array(T)
+
+
+def bone_par(T: dict, k: str) -> dict:
+    return {"torso": T["torso"], "upper": T[f"{k}.upper"], "lower": T[f"{k}.lower"]}
+
+
+def turn_about(par, P0, v):
+    """(image of the rest pivot, angle) of a rigid (p0, p1, theta)."""
+    p0, p1, th = par
+    R = np.array([[math.cos(th), -math.sin(th)], [math.sin(th), math.cos(th)]])
+    return p1 + (np.asarray(P0, float) - p0) @ R.T, th
+
+
+class PinnedLimb(Limb):
+    """A limb whose top stays with the torso (`pin_weight`), bent at the elbow / knee like `Limb`; with `patch` > 0 it
+    also carries the torso's own pixels around the pivot (a small grid, drawn over the stiff torso, pinned to the torso
+    at its far edge) so the cloth over the hip / shoulder stretches with the limb instead of ending at a hard edge."""
+    def __init__(self, img, ch, torso=None, disc_R=None, body=None, pin=None, blend=1.0, sections=8, stiff=6,
+                 across=3, pcell=6.0, **_):
+        self.img, self.ch, self.mesh = img, ch, "pinned"
+        self.inner, self.outer = INNER, OUTER
+        self.pin = dict(PIN, **(pin or {}))
+        self.body = body
+        al = img[..., 3] > 0
+        self.radius = max(4.0, half_width(al, ch["P"][1], ch["n"]))
+        self.hw = max(4.0, half_width(al, ch["P"][0], ch["d"][0]))
+        pz = self.pin
+        z1 = pz["reach"] * ch["R"] * max(1.0, pz["outer"] if pz["side"] else 1.0) * (1 + pz["grow"])
+        self.V, self.T = pin_strip_mesh(al, ch, max(blend, 0.05) * max(1.0, self.outer) * self.radius, z1, sections,
+                                        stiff, across)
+        self.blend, self.root = blend, 0.0
+        self.W, self.rank = self._weights(0)
+        self.patch = None
+        if torso is not None and pz["patch"] > 0:
+            yy, xx = np.mgrid[0:al.shape[0], 0:al.shape[1]]
+            rr = float(disc_R or ch["R"]) * pz["patch"]
+            reg = (torso[..., 3] > 0) & ((xx + 0.5 - ch["P"][0][0]) ** 2 + (yy + 0.5 - ch["P"][0][1]) ** 2 < rr ** 2)
+            if reg.any():
+                pimg = np.zeros_like(torso); pimg[reg] = torso[reg]
+                PV, PT = dense_mesh(reg, pcell)
+                ys, xs = np.nonzero(al)
+                lp = np.stack([xs + 0.5, ys + 0.5], 1)[::3]
+                dl = np.sqrt(((PV[:, None] - lp[None]) ** 2).sum(-1)).min(1)       # px to the nearest limb pixel
+                dr = np.linalg.norm(PV - ch["P"][0], axis=1)
+                # torso weight from the far edge: away from the limb's outline, and at the patch's rim
+                self.patch = {"img": pimg, "V": PV, "T": PT, "rr": rr,
+                              "edge": np.maximum(smooth(dl / (0.5 * ch["R"])), smooth((dr - rr + 0.5 * ch["R"]) / (0.5 * ch["R"])))}
+
+    def _angle(self, par):
+        return wrap(par["upper"][2] - par["torso"][2])
+
+    def _pinned_weights(self, Vt, par):
+        return pin_weight(Vt, self.ch, self.hw, self._angle(par), body=self.body, **self.pin)
+
+    def deform_pinned(self, Vt, g, h, par):
+        """(1 - h) x (torso and upper blended by g) + h x lower. "angle": about the pivot, the weighted angle and the
+        weighted pivot position; "linear": the weighted positions."""
+        P0 = self.ch["P"][0]
+        X = {b: transforms_par(par[b]) for b in BONES}
+        if self.pin["mode"] == "linear":
+            top = g[:, None] * X["torso"](Vt) + (1 - g)[:, None] * X["upper"](Vt)
+        else:
+            (ct, tt), (cu, tu) = turn_about(par["torso"], P0, Vt), turn_about(par["upper"], P0, Vt)
+            th = tt + (1 - g) * wrap(tu - tt)
+            c = g[:, None] * ct + (1 - g)[:, None] * cu
+            q = Vt - P0
+            top = c + np.stack([np.cos(th) * q[:, 0] - np.sin(th) * q[:, 1], np.sin(th) * q[:, 0] + np.cos(th) * q[:, 1]], 1)
+        return (1 - h)[:, None] * top + h[:, None] * X["lower"](Vt)
+
+    def draw_pinned(self, canvas, par):
+        X = {b: transforms_par(par[b]) for b in BONES}
+        W, _ = self._weights(self.side(X))
+        h = W[:, 2]
+        g = self._pinned_weights(self.V, par)
+        tw = W[self.T].mean(1)[:, 2] * (1 if FOLD_TOP == "lower" else -1)
+        ts = (1 - g)[self.T].mean(1)                                    # the limb's body over its pinned top
+        rank = np.empty(len(self.T), np.int64); rank[np.lexsort((ts, tw))] = np.arange(len(self.T))
+        raster(canvas, self.img, self.V, self.deform_pinned(self.V, g, h, par), self.T, rank)
+
+    def draw_patch(self, canvas, par):
+        if self.patch is None:
+            return
+        pc = self.patch; V = pc["V"]
+        g = self._pinned_weights(V, par)
+        g = g + (1 - g) * pc["edge"]
+        ts = (1 - g)[pc["T"]].mean(1)
+        rank = np.argsort(np.argsort(ts, kind="stable"), kind="stable")
+        raster(canvas, pc["img"], V, self.deform_pinned(V, g, np.zeros(len(V)), par), pc["T"], rank)
+
+    def counts(self):
+        out = {"verts": len(self.V), "tris": len(self.T)}
+        if self.patch is not None:
+            out.update(patch_verts=len(self.patch["V"]), patch_tris=len(self.patch["T"]))
+        return out
+
+
+def transforms_par(par):
+    p0, p1, th = par
+    R = np.array([[math.cos(th), -math.sin(th)], [math.sin(th), math.cos(th)]])
+    return lambda v: p1 + (v - p0) @ R.T
+
+
 def raster(canvas, src, Vs, Vd, T, rank):
     """Inverse-map every triangle (source verts Vs -> posed verts Vd, canvas px) with nearest sampling; where triangles
     overlap (the inside of a bent joint), the higher rank wins; transparent source pixels never cover anything."""
@@ -295,10 +485,23 @@ class Puppet:
                               **mesh_kw) for k in LIMBS}
         self.notes = []
         self.layers = self._draw_order()
+        self._joined = {k: L.img for k, L in self.limbs.items()}
+        self.plimbs = None
 
     def set(self, blend, root):
         for L in self.limbs.values():
             L.set_weights(blend, root)
+
+    def set_pin(self, **pin):
+        """Build the pinned limbs (PIN's dials, overridden by `pin`)."""
+        V = self.spec["views"][self.view]; discs = V.get("discs", {})
+        torso = self.rigid.get("torso")
+        body = None
+        if torso is not None:
+            ys, xs = np.nonzero(torso[..., 3] > 0); body = (float(xs.mean()), float(ys.mean()))
+        self.plimbs = {k: PinnedLimb(self._joined[k], chain(V, k), torso, discs.get(k, {}).get("R"), body, pin)
+                       for k in LIMBS}
+        return self
 
     def _draw_order(self):
         """The template's order with each limb's upper + lower replaced by its mesh. When the two are neighbours (as
@@ -320,15 +523,24 @@ class Puppet:
                 out.append(("part", n))
         return out
 
-    def render(self, T, bend=True):
+    def render(self, T, bend=True, pinned=False):
+        """stiff (bend=False), bending, or pinned (the pinned limbs, `set_pin`; built with PIN's dials on first use;
+        their torso patches are drawn right over the stiff torso)."""
         cv = np.zeros((rig.PX, rig.PX, 4), np.uint8)
         if not bend:
             for p in self.order:
                 pp.draw_rigid(cv, self.rigid[p], *T[p])
             return cv
+        if pinned and self.plimbs is None:
+            self.set_pin()
         for kind, p in self.layers:
             if kind == "part":
                 pp.draw_rigid(cv, self.rigid[p], *T[p])
+                if pinned and p == "torso":
+                    for k, L in self.plimbs.items():
+                        L.draw_patch(cv, bone_par(T, k))
+            elif pinned:
+                self.plimbs[p].draw_pinned(cv, bone_par(T, p))
             else:
                 self.limbs[p].draw(cv, transforms(T, p))
         return cv
@@ -358,15 +570,55 @@ def flex_pose(B, view, deg):
     return T
 
 
+def raise_pose(B, view, arm_deg, thigh_deg=None, knee=0.75):
+    """Both arms raised sideways (out and up, elbows straight) by `arm_deg` from rest; the near leg (as `hard_pose`)
+    lifted forward by `thigh_deg` (default arm_deg / 2) with the knee bent `knee` x that, shin back. Same (p0, p1,
+    theta) table as puppet.pose."""
+    J, C, jt = B["J"], B["C"], B["joints"]; f = pp.FWD[view]
+    thigh_deg = arm_deg / 2 if thigh_deg is None else thigh_deg
+    T = {"torso": (J["pelvis"], J["pelvis"], 0.0), "head": (J["neck"], J["neck"], 0.0)}
+    rot = lambda v, a: np.array([[math.cos(a), -math.sin(a)], [math.sin(a), math.cos(a)]]) @ v
+    for k in LIMBS:
+        p0, m0, e0 = jt[k]["pivot"], C[k]["mid"], C[k]["end"]
+        if k.startswith("arm"):
+            out_ = 1.0 if p0[0] > J["pelvis"][0] else -1.0
+            sg = 1.0 if (rot(m0 - p0, 0.1) - (m0 - p0))[0] * out_ > 0 else -1.0    # the turn that swings it outward
+            a_up = a_lo = sg * math.radians(arm_deg)
+        elif k == B["order"][1]:
+            side = math.copysign(1.0, f[0])
+            a_up = -side * math.radians(thigh_deg)
+            a_lo = a_up + side * knee * math.radians(thigh_deg)
+        else:
+            a_up = a_lo = 0.0
+        m1 = p0 + rot(m0 - p0, a_up)
+        e1 = m1 + rot(e0 - m0, a_lo)
+        T[f"{k}.upper"] = (p0, p0, a_up)
+        T[f"{k}.lower"] = (m0, m1, a_lo)
+        T[f"{k}.hand"] = (e0, e1, a_lo)
+    return T
+
+
 def clip_poses(P, clip, frames=FRAMES):
-    """[(pose table, label suffix)] for a clip: the walk (as the stiff preview), or flex (elbow / knee 0 -> 90 -> 0)."""
+    """[(pose table, label suffix)] for a clip: the walk (as the stiff preview), flex (elbow / knee 0 -> 90 -> 0), or
+    raise (arms sideways 0 -> 120 -> 0, the near thigh forward 0 -> 60 -> 0)."""
     if clip == "walk":
         return [(P.walk(i / frames), "") for i in range(frames)]
     out = []
     for i in range(frames):
-        deg = 90.0 * (1 - math.cos(2 * math.pi * i / frames)) / 2
-        out.append((P.flex(deg), f" {deg:.0f}°"))
+        e = (1 - math.cos(2 * math.pi * i / frames)) / 2
+        if clip == "raise":
+            out.append((raise_pose(P.B, P.view, 120.0 * e), f" {120 * e:.0f}°"))
+        else:
+            out.append((P.flex(90.0 * e), f" {90 * e:.0f}°"))
     return out
+
+
+def hardest(P, clip, frames=FRAMES):
+    """The clip's hardest frame: the walk's widest stride, flex / raise at their peak."""
+    if clip != "walk":
+        return frames // 2
+    a = [abs(wrap(T["legA.upper"][2] - T["legB.upper"][2])) for T, _ in clip_poses(P, clip, frames)]
+    return int(np.argmax(a))
 
 
 # ----------------------------------------------------------------------------- 4. the preview gif
@@ -405,20 +657,24 @@ def load(d: Path, view):
     return spec, imgs, (np.asarray(Image.open(fig).convert("RGBA")) if fig.exists() else None)
 
 
-def preview_frames(P, clip, frames=FRAMES):
-    """The gif's frames (stiff | bending, labelled) and the raw rgba renders {"stiff": [...], "bend": [...]}."""
+def preview_frames(P, clip, frames=FRAMES, pinned=False):
+    """The gif's frames (stiff | bending, labelled; with `pinned` a third panel, the pinned limbs) and the raw rgba
+    renders {"stiff": [...], "bend": [...], "pinned": [...]}."""
     poses = clip_poses(P, clip, frames)
     raw = {"stiff": [P.render(T, bend=False) for T, _ in poses], "bend": [P.render(T) for T, _ in poses]}
-    box = bbox(raw["stiff"] + raw["bend"])
+    if pinned:
+        raw["pinned"] = [P.render(T, pinned=True) for T, _ in poses]
+    box = bbox(raw["stiff"] + raw["bend"] + raw.get("pinned", []))
     lab = "stiff (today)" if clip == "walk" else "stiff"
     out = [row([panel(raw["stiff"][i], box, lab + poses[i][1]),
-                panel(raw["bend"][i], box, f"bending{poses[i][1]}")]) for i in range(frames)]
+                panel(raw["bend"][i], box, f"bending{poses[i][1]}")]
+               + ([panel(raw["pinned"][i], box, f"pinned{poses[i][1]}")] if pinned else [])) for i in range(frames)]
     return out, raw
 
 
-def cache_key(d: Path, spec, view, clip) -> str:
+def cache_key(d: Path, spec, view, clip, pinned=False) -> str:
     """Changes when the template, a part image, the figure or the bend / pose code changes."""
-    h = hashlib.sha1(f"{view}|{clip}|{FRAMES}".encode())
+    h = hashlib.sha1(f"{view}|{clip}|{FRAMES}{'|pinned' if pinned else ''}".encode())
     files = [d / "template.json", d / f"figure_{view}.png", Path(__file__), Path(pp.__file__)]
     files += [d / "parts" / view / f"{n}.png" for n in spec["views"][view]["order"]]
     for f in files:
@@ -430,9 +686,11 @@ def cache_dir(build, cid) -> Path:
     return config.data_dir() / "work" / "cache" / "bend_preview" / build / cid
 
 
-def bend_preview(build: str, cid: str, view: str = "front", clip: str = "walk", out: Path | None = None) -> Path:
+def bend_preview(build: str, cid: str, view: str = "front", clip: str = "walk", out: Path | None = None,
+                 pinned: bool = False) -> Path:
     """The stiff | bending gif of one candidate and view ("walk": the preview's walk, "flex": elbows and knees
-    0 -> 90 -> 0 degrees). Rendered on first request into `out` (default: the cache), never into the candidate folder.
+    0 -> 90 -> 0 degrees, "raise": arms sideways to 120 degrees and a thigh lift); `pinned` adds a third panel, the
+    pinned limbs (PIN). Rendered on first request into `out` (default: the cache), never into the candidate folder.
     Returns the gif's path."""
     if view not in ("front", "back") or clip not in CLIPS:
         raise ValueError(f"view must be front/back and clip one of {CLIPS}")
@@ -440,20 +698,21 @@ def bend_preview(build: str, cid: str, view: str = "front", clip: str = "walk", 
     if not (d / "template.json").exists():
         raise FileNotFoundError(f"no candidate {build} {cid}")
     spec = ppaint.template_for(d)
-    key = cache_key(d, spec, view, clip)
+    key = cache_key(d, spec, view, clip, pinned)
     out = Path(out) if out else cache_dir(build, cid)
-    path = out / f"{view}_{clip}_{key}.gif"
+    tag = f"{view}_{clip}_pinned_" if pinned else f"{view}_{clip}_"
+    path = out / f"{tag}{key}.gif"
     if path.exists():
         return path
     spec, imgs, fig = load(d, view)
-    frames, _ = preview_frames(Puppet(spec, view, imgs, fig), clip)
+    frames, _ = preview_frames(Puppet(spec, view, imgs, fig), clip, pinned=pinned)
     out.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(".tmp.gif")
     imageops.save(frames[0], tmp, save_all=True, append_images=frames[1:], duration=120, loop=0)
     tmp.replace(path)
     if out == cache_dir(build, cid):
-        for old in out.glob(f"{view}_{clip}_*.gif"):
-            if old != path:
+        for old in out.glob(f"{tag}*.gif"):
+            if old != path and len(old.stem) == len(path.stem):      # the 2-panel and pinned gifs keep each other
                 old.unlink(missing_ok=True)
     return path
 

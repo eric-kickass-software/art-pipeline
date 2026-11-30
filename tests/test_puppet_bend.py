@@ -5,6 +5,7 @@ preview pixel for pixel, and the op character.bend_preview returns a gif (cached
 Run: uv run python tests/test_puppet_bend.py"""
 import fixture_specs  # noqa: F401  (HD_SPECS: a copy of tests/fixtures/specs; before any hdart import)
 import atexit
+import hashlib
 import json
 import math
 import os
@@ -134,6 +135,27 @@ for view in ("front", "back"):
             cv = np.zeros((PX, PX, 4), np.uint8); L.draw(cv, pb.transforms(T, k))
             assert holes(cv[..., 3] > 0) == 0, f"{view} {k}: a hole in the flexed limb"
 
+    # the bending panel is unchanged by the pinned mode (A11.15 pass 3): digest of main b8cc352's bending renders
+    if view == "front":
+        _h = hashlib.sha1()
+    for clip in ("walk", "flex"):
+        for T, _ in pb.clip_poses(P, clip):
+            _h.update(P.render(T).tobytes())
+    # pinned: the rest pose is the bending one pixel for pixel; no holes in a limb at the raise's peak; few vertices
+    rest = pb.flex_pose(P.B, view, 0.0)
+    assert (P.render(rest, pinned=True) == P.render(rest)).all(), f"{view}: the pin changes the rest pose"
+    P.set_pin(patch=1.6)
+    assert (P.render(rest, pinned=True) == P.render(rest)).all(), f"{view}: the torso patch changes the rest pose"
+    P.set_pin()
+    Tr = pb.clip_poses(P, "raise")[pb.hardest(P, "raise")][0]
+    for k, L in P.plimbs.items():
+        cv = np.zeros((PX, PX, 4), np.uint8); L.draw_pinned(cv, pb.bone_par(Tr, k))
+        assert holes(cv[..., 3] > 0) == 0, f"{view} {k}: a hole in the pinned limb at 120 deg"
+        assert len(L.V) <= 72 and len(L.T) <= 100, (k, L.counts())
+assert _h.hexdigest() == "49fd2c3575327e383f7b4042b64f07594f455cea", "the bending renders changed"
+assert np.allclose(pb.pin_weight(np.array([[200., 100.], [200., 125.], [200., 160.]]), ch, 18, 0.0), [1, 0, 0]), \
+    "pin 1 at the pivot, 0 one pivot radius down"
+
 blob = ops.call("character.bend_preview", {"build": build, "candidate": cid, "view": "back", "clip": "flex"})
 assert isinstance(blob, ops.Blob) and blob.content_type == "image/gif" and blob.data[:6] == b"GIF89a"
 gif = Image.open(pb.cache_dir(build, cid) / next(p.name for p in pb.cache_dir(build, cid).glob("back_flex_*.gif")))
@@ -141,6 +163,10 @@ assert gif.n_frames == pb.FRAMES, gif.n_frames
 assert not list(d.glob("*.gif")), "nothing is written into the candidate"
 again = pb.bend_preview(build, cid, "back", "flex")
 assert again.read_bytes() == blob.data and len(list(pb.cache_dir(build, cid).glob("back_flex_*"))) == 1
+three = pb.bend_preview(build, cid, "back", "flex", pinned=True)
+g2, g3 = Image.open(again), Image.open(three)
+assert g3.width > g2.width * 1.4 and again.exists(), "pinned: a third panel, and the two-panel gif stays cached"
+assert pb.bend_preview(build, cid, "front", "raise").exists()
 try:
     ops.call("character.bend_preview", {"build": build, "candidate": "nope"}); raise AssertionError("missing candidate")
 except ops.OpError as e:
