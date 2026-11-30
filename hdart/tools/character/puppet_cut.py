@@ -796,6 +796,11 @@ def cut(build: str, seed: int = 1, blank: bool = True) -> str:
     except Exception as e:
         store.progress(d, 0, 5, "failed", seed, str(e)); raise
     (d / "progress.json").unlink(missing_ok=True)
+    try:   # the figure's own face becomes a swappable face of the race (Face tab); a cut without it is still a cut
+        from hdart.tools.character import puppet_face
+        puppet_face.face_from_cut(build, cid)
+    except Exception as e:
+        print(f"face harvest of {build} {cid} failed: {e}")
     return cid
 
 
