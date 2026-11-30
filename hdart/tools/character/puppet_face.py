@@ -480,6 +480,43 @@ def face_from_paint(race, build, cid):
     return fid
 
 
+def face_from_cut(build, cid):
+    """Harvest the figure's own face from a cut candidate (A11.11): the pixels the cut took off its front head
+    (`face_front.png`: eyes, brows, nose, mouth, tusks; the figure's pixels on the rest-pose canvas, the same canvas as
+    the head part, alpha 0 elsewhere) = the face layer, as is. A figure has no colour-keyed irises, so the iris levels
+    are usually empty (keyed 0: the eye ramps can't recolour this face). Tusks stick out past the blank head's shape:
+    they stay in the layer, drawn over it. Returns the face id (c_<cid>), or None for a cut made before A11.9 (no
+    face_front.png)."""
+    race = build.split(".", 1)[0]; d0 = ppt.out_dir(build) / cid; src = d0 / "face_front.png"
+    if not src.exists():
+        return None
+    L = np.asarray(Image.open(src).convert("RGBA")).copy(); L[L[..., 3] < 128] = 0   # cut pixels: alpha 0 or 255
+    head = np.asarray(Image.open(d0 / "parts" / "front" / "head.png").convert("RGBA"))
+    if L.shape != head.shape:
+        raise ValueError(f"{build} {cid}: face_front.png is {L.shape[1]}x{L.shape[0]}, the head part {head.shape[1]}x{head.shape[0]}.")
+    sp = ppt.template_for(d0); fc = sp["views"]["front"]["shapes"]["head"].get("face") or {}
+    lev = iris_levels(L, eyes=fc.get("eyes")) if (L[..., 3] > 0).any() else np.zeros_like(L)
+    fid = f"c_{cid}"; d = out_dir(race, "face") / fid; d.mkdir(parents=True, exist_ok=True)
+    Image.fromarray(L).save(d / "layer_front.png"); Image.fromarray(lev).save(d / "levels_front.png")
+    fig = d0 / "figure_front.png"   # the approved figure's head, as the "painted" view
+    im = np.asarray(Image.open(fig if fig.exists() else d0 / "parts" / "front" / "head.png").convert("RGBA"))
+    bg = Image.new("RGBA", im.shape[1::-1], (255, 255, 255, 255)); bg.alpha_composite(Image.fromarray(im))
+    box, _ = rig.head_box({"head": np.maximum(head, L)}, 0.05, 0.05, 0.05)
+    bg.convert("RGB").crop(box).resize((ppt.SHEET, ppt.SHEET), Image.LANCZOS).save(d / "paint_front.png")
+    store.write_meta(d, "face", seed=store.read_meta(d0).get("seed"), inputs={"cut": cid}, params={"from_cut": True},
+                     race=race, kind="face", on=build, paint=cid, cut=cid, from_cut=True,
+                     keyed={"front": int((lev[..., 3] > 0).sum())})
+    previews(race, "face", fid)
+    return fid
+
+
+def _blank_head(build, cid):
+    """True when a paint candidate's front head already has its face off (a cut made with `blank`): the previews then
+    draw it as it is, since blanking it again would smear ear lines and shading inside the face area."""
+    p = (store.read_meta(ppt.out_dir(build) / cid) or {}).get("params") or {}
+    return bool(p.get("cut")) and p.get("blank", True)
+
+
 def previews(race, kind, fid, ramp=None, save=True):
     """prev_<sex>_<view>.png (rig size, 576 px: the layer on that sex's painted puppet) and head close-ups; hair is coloured with
     `ramp` (a hair ramp name; default the first of the hair group). save=False returns data URLs instead (Face tab's
@@ -494,9 +531,10 @@ def previews(race, kind, fid, ramp=None, save=True):
             b = io.BytesIO(); im.save(b, "PNG"); urls[name] = "data:image/png;base64," + base64.b64encode(b.getvalue()).decode()
     for sex in SEXES:
         try:
-            _, sp, parts = base(f"{race}.{sex}")
+            bcid, sp, parts = base(f"{race}.{sex}")
         except ValueError:
             continue
+        reblank = kind == "face" and not _blank_head(f"{race}.{sex}", bcid)
         for v in ("front", "back"):
             f, fl = d / f"layer_{v}.png", d / f"levels_{v}.png"
             if kind == "hair" and fl.exists():
@@ -506,7 +544,7 @@ def previews(race, kind, fid, ramp=None, save=True):
                 if L is not None and fl.exists():   # face: the irises coloured with the eye ramp
                     ir = colour_levels(np.asarray(Image.open(fl).convert("RGBA")), colours); m_ = ir[..., 3] > 0
                     L[m_, :3] = ir[m_, :3]
-            comp = compose(sp, v, parts[v], [L], blank=(kind == "face"))
+            comp = compose(sp, v, parts[v], [L], blank=reblank)
             put(pp.on_bg(np.asarray(comp.resize((pp.PX, pp.PX), Image.LANCZOS))), f"prev_{sex}_{v}.png")
             if v == "front":
                 box, _ = rig.head_box(parts[v], 0.25, 0.15, 0.1)
