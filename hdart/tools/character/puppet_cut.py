@@ -9,8 +9,12 @@ rest pose are the approved image, pixel for pixel.
                search starts from the figure's own proportions (landmarks: neck, crotch, ankles, hand tips), so a tall
                figure with a small head is found as well as a chibi one. Hair found by figure_check is left out of
                the silhouette the fit reads (body): it stays in the art, but it can't pull the rig off the body.
+               The torso's joints are then measured, not stretched from the template's chibi torso (_measured): neck,
+               shoulders in their shoulder balls, hips on the creases, crotch, pelvis; a warp through them and the
+               torso's anchors carries the torso's outline onto the figure, and the limbs hang from those joints.
   3. template  the build's own template from the fit (build_template): the base template's joints moved to the figure,
-               its outlines stretched along and across each bone. Same parts, same draw order, same joint names.
+               its outlines stretched along and across each bone (the torso's warped). Same parts, same draw order,
+               same joint names.
   4. cut       every figure pixel gets one owner: the nearest bone (in that bone's widths), and between two parts that
                meet at a joint a line through it (labels), so the borders sit on the rig's joints. A part = its own
                pixels + the hidden end its shape reaches under parts drawn over it (parts_from); that end is the only
@@ -57,6 +61,9 @@ W_ANCHOR = 1.0      # what the torso's anchors missing the figure's cost (mean m
                     # where the figure's are, not where something wide beside the body (hair) draws the overlap
 W_SPINE = 2.0       # the same for the template's spine (at the crotch and the neck) off the figure's spine line, sideways
 JUMP = 0.008        # a torso edge stepping out more than this x the figure's height in one row: something joins it there
+SHOULDER_UP = 0.45  # the shoulder ball's centre: this share of the way down from the shoulder's top to the armpit
+HIP_T = 0.5         # the hip joint on the crease: this share of the way from the crotch to the outer hip point (the thigh's
+                    # middle at the crotch row)
 
 
 @dataclass
@@ -75,6 +82,36 @@ class Fit:
         """Template points -> figure points."""
         l = (np.asarray(c) - self.t0) * np.conj(self.b)
         return self.m0 + (l.real * self.s_len + 1j * l.imag * self.s_wid) * self.b * np.exp(1j * self.rot)
+
+
+def _tps_u(r):
+    return np.where(r > 0, r * r * np.log(np.maximum(r, 1e-12)), 0.0)
+
+
+@dataclass
+class Measured(Fit):
+    """The torso laid on the figure by its measured joints and anchors (_measured): template points go through a
+    thin-plate warp that takes each template anchor exactly to the figure's (and where nothing was measured, the plain
+    Fit's straight stretch, which the warp then is). `how` says per joint where it came from: measured, mirrored (the
+    other side's about the spine) or fit. Coordinates are scaled by 1/1000 inside (better conditioned)."""
+    src: np.ndarray = None
+    w: np.ndarray = None
+    a: np.ndarray = None
+    how: dict = field(default_factory=dict)
+    along: dict = field(default_factory=dict)   # {joint: unit}: a measured joint its limb may still slide along (hips: the crease)
+
+    def to_art(self, c):
+        z = np.asarray(c, complex) / 1000
+        return 1000 * (_tps_u(np.abs(z[..., None] - self.src)) @ self.w + self.a[0] + self.a[1] * z.real + self.a[2] * z.imag)
+
+
+def _tps(src, dst) -> tuple:
+    """(src, w, a) of the thin-plate warp taking points src to dst (complex, canvas px)."""
+    s, d = np.asarray(src, complex) / 1000, np.asarray(dst, complex) / 1000; n = len(s)
+    P = np.stack([np.ones(n), s.real, s.imag], 1)
+    A = np.block([[_tps_u(np.abs(s[:, None] - s[None])), P], [P.T, np.zeros((3, 3))]])
+    x = np.linalg.lstsq(A.astype(complex), np.concatenate([d, np.zeros(3)]), rcond=None)[0]
+    return s, x[:n], x[n:]
 
 
 @dataclass
@@ -173,7 +210,7 @@ def _best(t0, b, inside, ring, fg, m0, shifts, rots, lens, wids, ref=1.0, pen=No
     """The best placement on a grid: joint shifts (px), angles, lengths, widths (width as a factor of the length).
     Straying from the reference scale `ref` and from upright costs a little, so featureless art stays put. `pen`
     (m0, rot, s_len, s_wid arrays -> cost array) adds a cost per placement (the torso's anchors)."""
-    sh = np.array([complex(dx, dy) for dx in shifts for dy in shifts])
+    sh = np.array(list(shifts) if np.iscomplexobj(np.asarray(shifts)) else [complex(dx, dy) for dx in shifts for dy in shifts])
     g = np.stack(np.meshgrid(np.arange(len(sh)), rots, lens, wids, indexing="ij"), -1).reshape(-1, 4)
     m = m0 + sh[g[:, 0].astype(int)]; rot = g[:, 1]; sl = g[:, 2]; sw = g[:, 2] * g[:, 3]
     raw = _scores(t0, b, inside, ring, fg, m, rot, sl, sw)
@@ -184,9 +221,10 @@ def _best(t0, b, inside, ring, fg, m0, shifts, rots, lens, wids, ref=1.0, pen=No
     return Fit(t0, m[i], b, float(rot[i]), float(sl[i]), float(sw[i]), float(raw[i])), float(v[i])
 
 
-def _refine(f, inside, ring, fg, ref=1.0, shift=4, pen=None):
-    """A finer grid around a placement."""
+def _refine(f, inside, ring, fg, ref=1.0, shift=4, pen=None, along=None):
+    """A finer grid around a placement (`along`: the joint only slides along that direction)."""
     sh = range(-shift, shift + 1, 2) if shift else (0,)
+    sh = [d * along for d in sh] if along is not None else sh
     out, _ = _best(f.t0, f.b, inside, ring, fg, f.m0, sh, f.rot + np.radians(np.arange(-5, 5.1, 1.25)),
                    f.s_len * np.array([0.96, 1.0, 1.04]), (f.s_wid / f.s_len) * np.array([0.88, 0.94, 1.0, 1.06, 1.12]), ref,
                    pen)
@@ -386,6 +424,110 @@ def _anchors(tl, lm, t0, b, L, neck_y):
     return pen, rot0, x_at, wid
 
 
+def _shoulder(fg, side, top, pit) -> complex:
+    """The centre of the shoulder ball (canvas px) on side 0 (left in the image) or 1, from the shoulder's top and the
+    armpit straight below it: SHOULDER_UP of the way down, half the arm's width in from the shoulder's outer edge (the
+    width measured across the arm below the armpit, its rows' runs turned by the arm's slant), kept on the body."""
+    (sx, sy), (ax, ay) = top, pit; d = max(4.0, ay - sy); sgn = 1 if side == 0 else -1   # sgn: in, towards the spine
+    H, W = fg.shape; y = int(np.clip(round(sy + SHOULDER_UP * d), 0, H - 1)); arm = []
+    for yy in range(int(ay) + 2, min(H, int(ay + d))):   # the arm's run beside the torso, nearest it
+        rs = [r for r in _runs(fg[yy]) if (r[1] <= ax + 2 if side == 0 else r[0] >= ax - 2)]
+        if rs:
+            r = max(rs, key=lambda r: r[1]) if side == 0 else min(rs, key=lambda r: r[0])
+            arm.append(((r[0] + r[1] - 1) / 2, yy, r[1] - r[0]))
+    w = 0.8 * d
+    if len(arm) >= 4:
+        _, k = _line([q[:2] for q in arm]); w = float(np.clip(np.median([q[2] for q in arm]) / np.hypot(1, k), 0.4 * d, 2 * d))
+    run = next((r for r in _runs(fg[y]) if r[0] <= ax < r[1]), None)
+    edge = ax if run is None else float(run[0] if side == 0 else run[1] - 1)
+    # the ball sits over the armpit: its centre within a quarter arm width of the armpit's column (an arm held out
+    # level has no outer shoulder edge in the row: it runs on along the arm)
+    x = float(np.clip(edge + sgn * w / 2, ax - w / 4, ax + w / 4))
+    for _ in range(int(2 * d)):    # back onto the body (a notch in the outline)
+        if fg[y, int(np.clip(round(x), 0, W - 1))]:
+            break
+        x += sgn
+    return complex(x, y)
+
+
+def _measured(base: Fit, tl: dict, lm: dict, J, V: dict, fg) -> Fit:
+    """The torso's rig measured on the figure (A11.13), not stretched from the template's chibi torso: neck on the
+    spine at the neck row; each shoulder in its shoulder ball (_shoulder); each hip on the crease from the crotch to
+    the outer hip point (HIP_T); the crotch; the pelvis on the spine, as far between waist and crotch as the template's.
+    These and the torso's anchors (armpits, shoulder tops, waist, hip points: tl the template's, lm the figure's) make
+    a warp (Measured) that the torso's outline, waist seam and limbs' roots go through, so the shape follows the
+    figure's own silhouette between the joints. A side the figure doesn't show takes the other side's, mirrored about
+    the spine; a joint neither side shows (or no crotch at all) keeps `base`, the template fit."""
+    if not lm.get("crotch"):
+        return base
+    spine = _line(lm["spine"]) if lm.get("spine") and len(lm["spine"]) > 2 else None
+    at = lambda y: spine[0] + spine[1] * y
+    mirror = lambda p: None if p is None or spine is None else (2 * at(p[1]) - p[0], p[1])
+    src, dst, how = [], [], {}
+
+    def pair(name, t, q, kind="measured"):
+        if q is not None or name:   # a joint always (the fit's where nothing is measured), an anchor only when measured
+            src.append(t); dst.append(complex(*q) if q is not None else base.to_art(t))
+            if name:
+                how[name] = kind if q is not None else "fit"
+    side = lambda pre: sorted((k for k in V["joints"] if k.startswith(pre)), key=lambda k: J(f"{k}.pivot").real)
+    cr, nk = lm["crotch"], lm.get("neck"); Ct, Nt, Pt = J("crotch"), J("neck"), J("pelvis")
+    pits, tops, hips, waist = list(lm["armpits"]), list(lm["shoulders"]), list(lm["hips"]), lm.get("waist")
+    piv, kind = [None, None], ["measured", "measured"]
+    for s in (0, 1):   # shoulders: the side's own armpit; a missing top (the column runs on into the head): the other
+        if pits[s] and not tops[s] and (tops[1 - s] or nk):   # side's height, else the neck's
+            tops[s] = (pits[s][0], (tops[1 - s] or nk)[1]); kind[s] = "top mirrored" if tops[1 - s] else "top at neck"
+        if pits[s] and tops[s]:
+            piv[s] = _shoulder(fg, s, tops[s], pits[s])
+    for s in (0, 1):   # no armpit on a side (hair over it): the other side's shoulder, mirrored
+        if piv[s] is None and piv[1 - s] is not None and spine is not None:
+            q = mirror((piv[1 - s].real, piv[1 - s].imag)); piv[s] = complex(*q); kind[s] = "mirrored"
+            pits[s], tops[s] = mirror(pits[1 - s]), mirror(tops[1 - s])
+    for s in (0, 1):
+        if hips[s] is None and hips[1 - s]:
+            hips[s] = mirror(hips[1 - s])
+    pair("crotch", Ct, cr)
+    pair("neck", Nt, nk)   # the neck run's middle: the spine line, read below the armpits, drifts off it up there
+    yp = None   # the pelvis: as far between waist and crotch (or neck and crotch) as the template's
+    if waist and tl.get("waist"):
+        tw = tl["waist"][0][1]; yp = waist[0][1] + (Pt.imag - tw) / max(1.0, Ct.imag - tw) * (cr[1] - waist[0][1])
+    elif nk:
+        yp = nk[1] + (Pt.imag - Nt.imag) / max(1.0, Ct.imag - Nt.imag) * (cr[1] - nk[1])
+    pair("pelvis", Pt, None if yp is None or spine is None else (at(yp), yp))
+    for s, k in enumerate(side("arm")):
+        pair(f"{k}.pivot", J(f"{k}.pivot"), None if piv[s] is None else (piv[s].real, piv[s].imag), kind[s])
+    along = {}
+    for s, k in enumerate(side("leg")):
+        h = hips[s]; q = None if not h else (cr[0] + HIP_T * (h[0] - cr[0]), cr[1] + HIP_T * (h[1] - cr[1]))
+        pair(f"{k}.pivot", J(f"{k}.pivot"), q, "measured" if lm["hips"][s] else "mirrored")
+        if h and abs(complex(*h) - complex(*cr)) > 4:
+            along[f"{k}.pivot"] = (complex(*h) - complex(*cr)) / abs(complex(*h) - complex(*cr))
+    for name, mine in (("armpits", pits), ("shoulders", tops), ("hips", hips), ("waist", waist or [None, None])):
+        for s in (0, 1):   # the outline's anchors: only what both show
+            t = (tl.get(name) or [None, None])[s]
+            if t and mine[s]:
+                pair(None, complex(*t), mine[s])
+    keep = []   # a template point on top of an earlier one would make the warp tear: the joint (first) wins
+    for i, t in enumerate(src):
+        if all(abs(t - src[j]) > 3 for j in keep):
+            keep.append(i)
+    s_, w_, a_ = _tps([src[i] for i in keep], [dst[i] for i in keep])
+    m = Measured(base.t0, base.m0, base.b, base.rot, base.s_len, base.s_wid, base.score, s_, w_, a_, how, along)
+    m.m0 = complex(m.to_art(Pt))
+    return m
+
+
+def _map_score(f, inside, ring, fg) -> float:
+    """A fitted part's score (as _scores) through any Fit's map."""
+    H, W = fg.shape
+
+    def on(P):
+        a = np.asarray(f.to_art(P)); x, y = np.round(a.real).astype(int), np.round(a.imag).astype(int)
+        ok = (x >= 0) & (y >= 0) & (x < W) & (y < H)
+        return float((ok & fg[np.clip(y, 0, H - 1), np.clip(x, 0, W - 1)]).mean()) if len(P) else 0.0
+    return 0.65 * (on(inside) if len(inside) else 1.0) + 0.35 * (1 - on(ring) if len(ring) else 1.0)
+
+
 def fit_view(V: dict, parts: dict, fg: np.ndarray, seed: int = 7) -> dict:
     """{part: Fit}: the template view V (its rendered `parts` on the paint canvas) laid on the figure mask fg. The
     search starts from the figure's own proportions (landmarks: neck, crotch, ground), so a figure with a small head and
@@ -429,14 +571,21 @@ def fit_view(V: dict, parts: dict, fg: np.ndarray, seed: int = 7) -> dict:
         return float(np.clip(abs(far - out["torso"].to_art(piv)) / max(1.0, abs(tip - piv)), 0.3, 3.0)), far
     # torso: around the pelvis, its own height and width; turned and placed sideways by the spine, as wide as waist and
     # hips say, its anchors (armpits, shoulder tops, hip points, spine) held to the figure's
-    t = Pt; b = unit(Nt - t)
-    pen, rot0, x_at, wid = _anchors(landmarks(figure), lm, t, b, s_torso * abs(Ct - Nt), Nt.imag)
+    t = Pt; b = unit(Nt - t); tl = landmarks(figure)
+    pen, rot0, x_at, wid = _anchors(tl, lm, t, b, s_torso * abs(Ct - Nt), Nt.imag)
     if x_at is not None:
         m_pelvis = complex(x_at(m_pelvis.imag), m_pelvis.imag)
     wids = np.arange(0.4, 1.61, 0.1) if wid is None else wid / s_torso * np.arange(0.6, 1.67, 0.07)
     f, _ = _best(t, b, pin["torso"], prg["torso"], fg, m_pelvis, range(-36, 37, 6), rot0 + np.radians(np.arange(-15, 16, 5)),
                  s_torso * np.arange(0.7, 1.36, 0.05), wids, ref=s_torso, pen=pen)
     out["torso"] = _refine(f, pin["torso"], prg["torso"], fg, ref=s_torso, pen=pen)
+    # then its joints and outline measured on the figure: that fit is only the fallback for what the figure doesn't show
+    m = _measured(out["torso"], tl, lm, J, V, fg)
+    if m is not out["torso"]:
+        m.score = _map_score(m, pin["torso"], prg["torso"], fg); out["torso"] = m
+    # a measured root doesn't slide; a mirrored one is a guess (a three-quarter body isn't symmetric): its limb may
+    # move it further than a fitted one
+    how = getattr(out["torso"], "how", {}); hung = {k for k, v in how.items() if v in ("measured", "top mirrored", "top at neck")}
     # head: from the neck, one scale (its outline comes from the art anyway)
     t = Nt; m0 = out["torso"].to_art(t)
     if lm["neck"] and lm["crotch"]:
@@ -449,14 +598,17 @@ def fit_view(V: dict, parts: dict, fg: np.ndarray, seed: int = 7) -> dict:
         names = [f"{k}.{s}" for s in ("upper", "lower", "hand")]
         bone = {n: (J(V["limbs"][n]["from"]), J(V["limbs"][n]["to"])) for n in names}
         best = None; leg = k.startswith("leg"); est, goal = leg_scale(k) if leg else arm_scale(k)
-        root_ = out["torso"].to_art(bone[names[0]][0])
+        root_ = out["torso"].to_art(bone[names[0]][0]); fixed = f"{k}.pivot" in hung
+        u = getattr(out["torso"], "along", {}).get(f"{k}.pivot") if fixed else None   # a hip stays on its crease
+        root_sh = ([d * u for d in range(-12, 13, 6)] if u is not None else (0,)) if fixed else \
+            range(-24, 25, 6) if how.get(f"{k}.pivot") == "mirrored" else range(-12, 13, 6)
         s_mid = est or (s_leg if k.startswith("leg") else float(np.sqrt(s_torso * s_leg)))
         for s in s_mid * (LIMB_NEAR if est else LIMB_SCALES):   # measured: search near it; not: the whole range
             chain, total = {}, 0.0; parent = out["torso"]
             for n in names:
                 t0, t1 = bone[n]; seg = n.split(".")[1]
                 f, v = _best(t0, unit(t1 - t0), pin[n], prg[n], fg, parent.to_art(t0),
-                             (0,) if seg == "lower" else (range(-12, 13, 6) if seg == "upper" else range(-6, 7, 6)),
+                             (0,) if seg == "lower" else root_sh if seg == "upper" else range(-6, 7, 6),
                              np.radians(np.arange(-132, 133, 6)) if seg == "hand" else np.radians(np.arange(-72, 73, 6)),
                              s * HAND_LENS if seg == "hand" else (s,), LIMB_WIDS, ref=s)
                 chain[n] = f; total += v; parent = f
@@ -470,7 +622,8 @@ def fit_view(V: dict, parts: dict, fg: np.ndarray, seed: int = 7) -> dict:
         for n in names:   # refine down the chain, each child re-hung on its refined parent (keeping its joint's slide)
             f = chain[n]; slide = f.m0 - was.to_art(f.t0)
             g = _refine(Fit(f.t0, parent.to_art(f.t0) + slide, f.b, f.rot, f.s_len, f.s_wid), pin[n], prg[n], fg, ref=s,
-                        shift=0 if n.endswith(".lower") else 4)
+                        shift=0 if n.endswith(".lower") or (n.endswith(".upper") and fixed and u is None) else 4,
+                        along=u if n.endswith(".upper") else None)
             out[n] = g; was = f; parent = g
     return out
 
@@ -497,7 +650,8 @@ def build_template(V: dict, fits: dict, S: float) -> dict:
                 pts.append([round(float(t2), 3), round(float(n) * f.s_wid, 1)])
             out["limbs"][f"{k}.{seg}"]["points"] = pts
     tor, head = fits["torso"], fits["head"]
-    out["joints"]["neck"] = rg(head.m0); out["joints"]["pelvis"] = rg(tor.m0)
+    measured = getattr(tor, "how", {}).get("neck") == "measured"   # the neck row on the spine, else where the head sat
+    out["joints"]["neck"] = rg(tor.to_art(cx(V["joints"]["neck"])) if measured else head.m0); out["joints"]["pelvis"] = rg(tor.m0)
     out["joints"]["crotch"] = rg(tor.to_art(cx(V["joints"]["crotch"])))
     out["shapes"]["torso"]["points"] = [rg(tor.to_art(cx(p))) for p in V["shapes"]["torso"]["points"]]
     out["shapes"]["head"]["points"] = [rg(head.to_art(cx(p))) for p in V["shapes"]["head"]["points"]]
