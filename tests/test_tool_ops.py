@@ -213,6 +213,28 @@ refused(lambda: ops.call("character.generate_paint", {"build": "human"}), 400, "
 j = jobs.QUEUE.get(ops.call("character.clean_figure", {"build": "elf.female", "file": "candidates/elf/female/f.png"})["job"])
 assert j["kind"] == "race_clean" and j["args"] == {"build": "elf.female", "file": "candidates/elf/female/f.png", "seed": 1, "tries": 3}
 refused(lambda: ops.call("character.clean_figure", {"build": "elf.unisex", "file": "x.png"}), 400, "male or female")
+# the joint check: the proposal queues one CPU fit per build (asked again, the same job); preview and save need it
+from PIL import Image
+try:
+    ops.call("character.cut_proposal", {"build": "human.female"}); raise AssertionError("no figures, no proposal")
+except ValueError as e:
+    assert "approved front" in str(e)
+fd = W.candidates_dir() / "human" / "female"; fd.mkdir(parents=True, exist_ok=True)
+with W.edit_state() as s:
+    b = s["builds"].setdefault("human.female", {"race": "human", "sex": "female"})
+    for v in ("front", "back"):
+        Image.new("RGB", (64, 64), "white").save(fd / f"{v}.png"); b[v] = {"candidates": [W.rel(fd / f"{v}.png")], "approved": W.rel(fd / f"{v}.png")}
+r = ops.call("character.cut_proposal", {"build": "human.female"})
+assert r["ready"] is False and jobs.QUEUE.get(r["job"])["kind"] == "cut_fit" and jobs.QUEUE.get(r["job"])["args"] == {"build": "human.female"}
+assert r["views"]["back"] == {"figure": "candidates/human/female/back.png", "ready": False, "saved": None, "others": []}, r["views"]["back"]
+assert ops.call("character.cut_proposal", {"build": "human.female"})["job"] == r["job"]
+assert not jobs.KINDS["cut_fit"].gpu and ops.get("character.cut_preview").read_only
+for name, args in (("character.cut_preview", {"view": "back"}), ("character.save_cut_joints", {"view": "back", "joints": {}})):
+    try:
+        ops.call(name, {"build": "human.female", **args}); raise AssertionError(name)
+    except ValueError as e:
+        assert "no proposal yet" in str(e), e
+assert ops.call("character.clear_cut_joints", {"build": "human.female"}) == {"cleared": []}
 
 # jobs: queue (the page's raw form), wait, cancel, refusals
 r = ops.call_alias(jobs_api.LEGACY, "jobs", {"jobs": [{"kind": "tpl_measure", "build": "human.unisex", "label": "t"}]})

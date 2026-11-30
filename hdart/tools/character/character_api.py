@@ -272,6 +272,76 @@ def cut(build: str, seed: int = 1, blank: bool = True) -> dict:
     return {"job": jobs.enqueue("cut", {"build": build, "seed": seed, "blank": blank}, f"{race} · {sex} · cut")["id"]}
 
 
+# The joint check: the cut in two steps with Eric in between. cut_proposal (the fit, CPU, about 40 s a view, kept per
+# figure file) → cut_preview while he moves joints (2-3 s, nothing saved) → save_cut_joints → character.cut finishes
+# with them. Joints are in rig px (template.json's), {limb: {pivot, mid, end, tip: [x, y]}, neck, pelvis, crotch:
+# [x, y]}; on the canvas (the overlay image) a joint is at S x its rig px. A cut with nothing saved is fitted as before.
+
+
+@ops.op("character.cut_proposal", queues="cut_fit")
+def cut_proposal(build: str) -> dict:
+    """The joint check's start: the fit's proposal for a build's approved figures, front and back (queued when there
+    is none yet: CPU, about 40 s a view; call again when its job is done). Returns {"build", "ready", "job": id or None,
+    "views": {view: {"figure": file under sprites/ai (character.image), "ready", "saved": Eric's joints or None,
+    "others"; once fitted: "key", "joints" (rig px), "placed" ({"crop": file px, "box": canvas px, "canvas", "S"}),
+    "scores", "how", "made", "seconds", "saved_on_this"}}}.
+    """
+    race, sex = _sex(build)
+    from hdart.tools.character import puppet_cut
+    views = puppet_cut.proposal_doc(build); ready = all(v["ready"] for v in views.values()); job = None
+    if not ready:   # one fit per build at a time
+        q = jobs.current()
+        with q.lock:
+            act = next((j for j in q.items if j["kind"] == "cut_fit" and j["args"].get("build") == build
+                        and j["status"] in ("queued", "running")), None)
+        job = act["id"] if act else jobs.enqueue("cut_fit", {"build": build}, f"{race} · {sex} · cut fit")["id"]
+    return {"build": build, "ready": ready, "job": job, "views": views}
+
+
+@ops.op("character.cut_preview", read_only=True)
+def cut_preview(build: str, view: str, joints: dict | None = None) -> dict:
+    """Re-cut one view of a build on its proposal with these joints, without saving (CPU, a few seconds, no fit, no
+    GPU). Returns {"overlay": data URL (the canvas, part borders drawn), "posed": data URL (a walk frame, flat caps),
+    "joint_miss": {joint: canvas px off its parts' border}, "rebuilt_error", "joints" (the whole set used), "moved"}.
+
+    Args:
+        joints: the joints to try, rig px: {"legB": {"end": [x, y]}} or flat {"legB.end": [x, y]}; only what is given
+            moves. Omitted: the saved joints, else the proposal's
+    """
+    _sex(build)
+    from hdart.tools.character import puppet_cut
+    r = puppet_cut.preview_joints(build, view, joints)
+    return {**r, "overlay": _ws().url(r["overlay"]), "posed": _ws().url(r["posed"])}
+
+
+@ops.op("character.save_cut_joints")
+def save_cut_joints(build: str, view: str, joints: dict) -> dict:
+    """Save Eric's joints for the approved figure of one view (laid over the proposal's); every later character.cut of
+    that figure file uses them, another approved figure ignores them. Returns {"view", "figure", "joints", "moved",
+    "proposal", "saved"}.
+
+    Args:
+        joints: the joints to save, rig px: {"legB": {"end": [x, y]}} or flat {"legB.end": [x, y]}; the rest stay the
+            proposal's
+    """
+    _sex(build)
+    from hdart.tools.character import puppet_cut
+    return puppet_cut.save_joints(build, view, joints)
+
+
+@ops.op("character.clear_cut_joints")
+def clear_cut_joints(build: str, view: str | None = None) -> dict:
+    """Forget the saved joints of a build's approved figure (one view, or both): its next cut is fitted. Returns
+    {"cleared": [views]}.
+
+    Args:
+        view: "front" or "back"; omit for both
+    """
+    _sex(build)
+    from hdart.tools.character import puppet_cut
+    return {"cleared": puppet_cut.clear_joints(build, view)}
+
+
 @ops.op("character.approve_paint")
 def approve_paint(build: str, candidate: str, on: bool = True) -> dict:
     """Approve (or un-approve) a Paint candidate; one per build. Returns the build's paint state."""
