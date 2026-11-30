@@ -213,6 +213,24 @@ refused(lambda: ops.call("character.generate_paint", {"build": "human"}), 400, "
 j = jobs.QUEUE.get(ops.call("character.clean_figure", {"build": "elf.female", "file": "candidates/elf/female/f.png"})["job"])
 assert j["kind"] == "race_clean" and j["args"] == {"build": "elf.female", "file": "candidates/elf/female/f.png", "seed": 1, "tries": 3}
 refused(lambda: ops.call("character.clean_figure", {"build": "elf.unisex", "file": "x.png"}), 400, "male or female")
+# Turn legs: queued on an approved pair only; approving a legs twin keeps the back, queues no back, carries joints over
+assert "race_legs" in jobs.KINDS and "race_legs_joints" in jobs.KINDS
+refused(lambda: ops.call("character.turn_legs", {"build": "elf.unisex"}), 400, "male or female")
+with W.edit_state() as s:
+    s["builds"]["elf.male"] = {"front": {"candidates": ["f0.png", "fl.png"], "approved": "f0.png",
+                                         "meta": {"fl.png": {"from": "f0.png", "legs": {"of": "f0.png"}}}},
+                               "back": {"candidates": ["b0.png"]}, "cut_joints": {"f0.png": {"view": "front", "joints": {}}}}
+refused(lambda: ops.call("character.turn_legs", {"build": "elf.male"}), 400, "approve the figure back first")
+with W.edit_state() as s:
+    s["builds"]["elf.male"]["back"]["approved"] = "b0.png"
+j = jobs.QUEUE.get(ops.call("character.turn_legs", {"build": "elf.male", "seeds": 1})["job"])
+assert j["kind"] == "race_legs" and j["args"] == {"build": "elf.male", "seeds": 1, "seed": 1} and j["label"] == "elf · male · turn legs"
+r = ops.call("character.approve_mannequin", {"build": "elf.male", "facing": "front", "file": "fl.png"})
+assert r["front"]["approved"] == "fl.png" and r["back"]["approved"] == "b0.png" and "back_job" not in r
+j = jobs.QUEUE.get(r["joints_job"])
+assert j["kind"] == "race_legs_joints" and j["args"] == {"build": "elf.male", "view": "front"}
+r = ops.call("character.approve_mannequin", {"build": "elf.male", "facing": "front", "file": "f0.png"})   # not a twin
+assert "approved" not in r["back"] and "back_job" in r and "joints_job" not in r
 # the joint check: the proposal queues one CPU fit per build (asked again, the same job); preview and save need it
 from PIL import Image
 try:

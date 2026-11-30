@@ -26,6 +26,9 @@ Every function here is an op (hdart/core/ops.py): GET /api/ops lists them, POST 
 (GET for read-only ones). LEGACY maps the page's older /api/ws/<action> routes onto them.
 """
 from hdart.core import jobs, ops
+# figure_legs registers its job kinds (race_legs, race_legs_joints) on import; the Studio's JOB_MODULES doesn't list it,
+# so it is imported here, where the Studio imports every op module at start
+from hdart.tools.character import figure_legs  # noqa: F401
 
 ops.param_docs("character.", {
     "race": 'a race id from races.json, e.g. "human", "halforc"',
@@ -187,19 +190,54 @@ def clean_figure(build: str, file: str, seed: int = 1, tries: int = 3) -> dict:
     return {"job": jobs.enqueue("race_clean", a, f"{race} · {sex} · front · bald twin")["id"]}
 
 
+@ops.op("character.turn_legs", queues="race_legs")
+def turn_legs(build: str, seeds: int = 2, seed: int = 1) -> dict:
+    """Queue "Turn the legs" on a build's approved figure front and back (run it before the joint check): a 3D leg
+    guide (a MakeHuman body in Blender, three-quarter stance, from the puppet's camera) fitted to each leg's hip and
+    hip -> ankle length, and a masked FLUX repaint of only the legs. Makes up to `seeds` new front candidates and as
+    many new backs in the stance found on the front (each figure-checked); a result that snapped back to the old legs
+    is rejected and the next seed tried. Nothing is approved or replaced. The twins' meta (workshop.json) has `from`,
+    `seed` and `legs` {of, stance, elevation, foot, denoise, tries, rejected, joints (the guide's leg joints, rig px)};
+    the job's result lists the twins and seeds per view and a `message`. Approving a front twin keeps the approved
+    back and carries the saved joints over (character.approve_mannequin). Returns {"job": id}.
+
+    Args:
+        build: a male or female build with its figure front and back approved, e.g. "human.male"
+        seeds: how many twins per view (each a FLUX image; a rejected seed costs one more try)
+    """
+    race, sex = _sex(build)
+    if sex not in ("male", "female"):
+        raise ops.OpError(f"build {build!r}: turning the legs is for a male or female figure")
+    s = _ws().load_state()
+    miss = [f for f in ("front", "back") if not _races().approved(s, build, f)]
+    if miss:
+        raise ops.OpError(f"{build}: approve the figure {' and '.join(miss)} first (the legs are turned on the approved pair)")
+    a = {"build": build, "seeds": seeds, "seed": seed}
+    return {"job": jobs.enqueue("race_legs", a, f"{race} · {sex} · turn legs")["id"]}
+
+
 @ops.op("character.approve_mannequin")
 def approve_mannequin(build: str, facing: str, file: str, auto_back: bool = True, n: int = 3) -> dict:
     """Approve a mannequin candidate. A new front drops the back's approval and (auto_back) queues n back views
-    made from it. Returns the build's mannequin state (front, back), plus "back_job" when a back was queued.
+    made from it. A legs twin of the approved figure (character.turn_legs) is the same character: its back stays
+    approved, no back is queued, and when the original has saved joints a "race_legs_joints" job gives them to the twin
+    (the twin's fit first, then the arms and torso as saved, the legs from the guide). Returns the build's mannequin
+    state (front, back), plus "back_job" when a back was queued, "joints_job" when joints are carried over.
 
     Args:
         file: the candidate's path under sprites/ai/ (character.race lists them)
         auto_back: after a front, queue the matching back right away
         n: how many backs to queue
     """
-    out = _races().approve_race(build, facing, file)
-    if facing == "front" and auto_back:
-        race, sex = _sex(build)
+    races = _races(); s = _ws().load_state(); race, sex = _sex(build)
+    twin = races.legs_twin_of(s, build, facing, file)
+    out = races.approve_race(build, facing, file)
+    if twin:
+        if twin in s["builds"][build].get("cut_joints", {}):
+            job = jobs.enqueue("race_legs_joints", {"build": build, "view": facing},
+                               f"{race} · {sex} · {facing} · joints to the legs twin")
+            out = {**out, "joints_job": job["id"]}
+    elif facing == "front" and auto_back:
         job = jobs.enqueue("race", {"race": race, "sex": sex, "facing": "back", "n": n, "seed": 11},
                            f"{race} · {sex} · back")
         out = {**out, "back_job": job["id"]}

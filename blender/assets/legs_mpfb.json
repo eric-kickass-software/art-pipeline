@@ -1,0 +1,103 @@
+{
+ "mpfb": "2.0.18",
+ "blender": "5.2.2 LTS",
+ "rig": "game_engine",
+ "keep_w": 0.2,
+ "base": {
+  "age": 0.5,
+  "proportions": 0.5,
+  "height": 0.5,
+  "cupsize": 0.5,
+  "firmness": 0.5,
+  "gender": 1.0,
+  "muscle": 0.5,
+  "weight": 0.5,
+  "race": {
+   "asian": 0.33,
+   "caucasian": 0.34,
+   "african": 0.33
+  }
+ },
+ "targets": {
+  "measure-thigh-circ-incr": 1.0,
+  "measure-calf-circ-incr": 1.0,
+  "measure-knee-circ-incr": 0.6,
+  "upperlegs-height-decr": 1.0,
+  "lowerlegs-height-decr": 1.0
+ },
+ "bodies": {
+  "human.male": {
+   "macros": {
+    "gender": 1.0,
+    "muscle": 0.7,
+    "weight": 0.5
+   },
+   "objects": [
+    "rig.human_male",
+    "leg.human_male.L",
+    "leg.human_male.R"
+   ]
+  },
+  "human.female": {
+   "macros": {
+    "gender": 0.0,
+    "muscle": 0.5,
+    "weight": 0.5
+   },
+   "objects": [
+    "rig.human_female",
+    "leg.human_female.L",
+    "leg.human_female.R"
+   ]
+  },
+  "elf.male": {
+   "macros": {
+    "gender": 1.0,
+    "muscle": 0.5,
+    "weight": 0.35
+   },
+   "objects": [
+    "rig.elf_male",
+    "leg.elf_male.L",
+    "leg.elf_male.R"
+   ]
+  },
+  "elf.female": {
+   "macros": {
+    "gender": 0.0,
+    "muscle": 0.4,
+    "weight": 0.35
+   },
+   "objects": [
+    "rig.elf_female",
+    "leg.elf_female.L",
+    "leg.elf_female.R"
+   ]
+  },
+  "halforc.male": {
+   "macros": {
+    "gender": 1.0,
+    "muscle": 0.95,
+    "weight": 0.75
+   },
+   "objects": [
+    "rig.halforc_male",
+    "leg.halforc_male.L",
+    "leg.halforc_male.R"
+   ]
+  },
+  "halforc.female": {
+   "macros": {
+    "gender": 0.0,
+    "muscle": 0.8,
+    "weight": 0.6
+   },
+   "objects": [
+    "rig.halforc_female",
+    "leg.halforc_female.L",
+    "leg.halforc_female.R"
+   ]
+  }
+ },
+ "blend_bytes": 700577
+}
