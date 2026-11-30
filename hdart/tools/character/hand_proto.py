@@ -288,8 +288,19 @@ def _sample(F, box, arr_list, res):
     return out
 
 
-def _shade(mask, N, Z, cols, lw_ss, inner_ss, D=None, K=None):
-    """Toon: 3 skin levels by N . LIGHT, a silhouette line inside the edge, thinner lines at depth steps and creases."""
+def valleys(mask, N, k, th):
+    """Grooves (pass 5): where the screen-space normal converges (its divergence below -th per px, measured k px
+    apart), e.g. between fingers pressed together, which have neither a depth step nor a sharp crease."""
+    nx, ny = N[..., 0], N[..., 1]
+    dx = (np.roll(nx, -k, 1) - np.roll(nx, k, 1)) / (2 * k)
+    dy = -(np.roll(ny, -k, 0) - np.roll(ny, k, 0)) / (2 * k)      # camera y is up, image rows go down
+    ok = mask & np.roll(mask, k, 1) & np.roll(mask, -k, 1) & np.roll(mask, k, 0) & np.roll(mask, -k, 0)
+    return ok & (dx + dy < -th)
+
+
+def _shade(mask, N, Z, cols, lw_ss, inner_ss, D=None, K=None, valley=0.0):
+    """Toon: 3 skin levels by N . LIGHT, a silhouette line inside the edge, thinner lines at depth steps and creases
+    (and at grooves where the normal converges, if valley > 0: its threshold, see `valleys`)."""
     d = N @ (LIGHT / np.linalg.norm(LIGHT))
     img = np.zeros(mask.shape + (4,), np.float32)
     lit, sh, hl, line = (np.array(cols[k], np.float32) for k in ("lit", "shadow", "hl", "line"))
@@ -310,6 +321,8 @@ def _shade(mask, N, Z, cols, lw_ss, inner_ss, D=None, K=None):
     for ax in (0, 1):
         nb = np.roll(N, k, ax); nm = np.roll(mask, k, ax)
         cr |= mask & nm & ((N * nb).sum(-1) < 0.35)
+    if valley > 0:
+        cr |= valleys(mask, N, SS, valley)
     inner = _dil(st | cr, inner_ss) & mask
     if K is not None or D is not None:
         _details(img, mask, d, cols, D, K, max(1.0, 0.55 * inner_ss))
@@ -382,11 +395,16 @@ def _wrist_blend(img, H, fore, gx, gy, along, F, m, cols):
     img[..., :3] = img[..., :3] * (1 - a) + fc[..., :3] * a
 
 
-def toon(B, view, arm, m, R, F, cols=None, details=True, wrist_blend=False, keep=None):
+INNER_LW = 0.3          # the inner (depth step, crease) lines' width x the silhouette line's
+VALLEY = 0.0            # groove lines between fingers off (pass 5 turns them on through toon(valley=...))
+
+
+def toon(B, view, arm, m, R, F, cols=None, details=True, wrist_blend=False, keep=None, inner=INNER_LW, valley=VALLEY):
     """One hand's layers on the paint canvas (RGBA uint8 each): hand (whole), and for a grip: under, weapon, fingers
     (draw under < weapon < fingers; fingers = the hand minus where it is behind the weapon).
     keep (pass 4): a canvas bool mask of where the hand may show (the hand side of the forearm's cut, and under the
-    forearm); the stub is then shaded longer and clipped after shading, so it has no outline across its end."""
+    forearm); the stub is then shaded longer and clipped after shading, so it has no outline across its end.
+    inner: the inner lines' width x the silhouette's; valley: the groove-line threshold (0 = off, see `valleys`)."""
     cols = cols or m
     res = R["info"]["res"]
     masks = [R["hand"][0]] + ([R["cyl"][0]] if "cyl" in R else [])
@@ -396,7 +414,7 @@ def toon(B, view, arm, m, R, F, cols=None, details=True, wrist_blend=False, keep
     x0, y0 = np.floor(corners.min(0)).astype(int) - 6
     x1, y1 = np.ceil(corners.max(0)).astype(int) + 6
     box = (x0, y0, x1, y1)
-    lw_ss = m["lw"] * SS; in_ss = max(1.5, 0.3 * m["lw"] * SS)
+    lw_ss = m["lw"] * SS; in_ss = max(1.5, inner * m["lw"] * SS)
     H, NH, ZH = _sample(F, box, list(R["hand"]), res)
     # clip the wrist stub a little above the wrist (the forearm is drawn over the hand anyway)
     gx, gy = np.meshgrid(x0 + (np.arange((x1 - x0) * SS) + 0.5) / SS, y0 + (np.arange((y1 - y0) * SS) + 0.5) / SS)
@@ -405,7 +423,7 @@ def toon(B, view, arm, m, R, F, cols=None, details=True, wrist_blend=False, keep
     D = K = None
     if details and "d" in R:
         D, K = _sample(F, box, [R["d"], R["k"]], res)
-    layers = {"hand": _shade(H, NH, ZH, cols, lw_ss, in_ss, D=D, K=K)}
+    layers = {"hand": _shade(H, NH, ZH, cols, lw_ss, in_ss, D=D, K=K, valley=valley)}
     if wrist_blend:
         _wrist_blend(layers["hand"], H, B["parts"][view].get(f"{arm}.lower"), gx, gy, along, F, m, cols)
     if keep is not None:

@@ -11,6 +11,35 @@ def test_pick_levels():
     assert hw.pick_levels({3: 559, 4: 3562}) == (3, 4, 4)
 
 
+def test_pick_levels_min_contrast():
+    """Pass 5: the half-orc's levels 2 and 3 differ ~7 %, so with min_contrast .12 the shadow drops to level 1."""
+    key = [(74, 89, 64), (86, 103, 74), (110, 136, 91), (118, 147, 97), (179, 204, 145)]
+    cnt = {0: 1, 1: 700, 2: 3100, 3: 6300}
+    assert hw.pick_levels(cnt, 5, key) == (2, 3, 3)
+    assert hw.pick_levels(cnt, 5, key, 0.12) == (1, 3, 3)
+    assert hw.pick_levels({2: 3100, 3: 6300}, 5, key, 0.12) == (2, 3, 3)    # no deeper used level: as before
+
+
+def test_relaxed_jobs_roll_per_view_and_side():
+    js = {j["name"]: j["roll"] for j in hw.relaxed_jobs({"front_L": 45, "back_R": -60})}
+    assert js["front_relaxed_L"] == 45 and js["back_relaxed_R"] == -60 and js["front_relaxed_R"] == 0
+    assert all(r == 0 for r in (j["roll"] for j in hw.relaxed_jobs()))
+
+
+def test_valleys_find_the_groove_between_two_fingers():
+    """Two cylinders side by side (normals tilting outward from each axis): the groove where they meet is a valley,
+    the cylinders' middles are not."""
+    w = 40
+    x = np.arange(2 * w)
+    u = ((x % w) - (w - 1) / 2) / (w / 2)                       # -1..1 across each cylinder
+    nx = np.clip(u, -0.95, 0.95); nz = np.sqrt(1 - nx ** 2)
+    N = np.zeros((20, 2 * w, 3), np.float32); N[..., 0] = nx; N[..., 2] = nz
+    mask = np.ones((20, 2 * w), bool)
+    v = hp.valleys(mask, N, 2, 0.015)
+    assert v[10, w - 1] or v[10, w]                              # the groove
+    assert not v[10, w // 2] and not v[10, w + w // 2]           # the middles
+
+
 def test_band_of_maps_tones_to_levels_and_line_to_not_skin():
     key = [(10, 10, 10), (100, 60, 60), (150, 100, 90), (200, 150, 140), (240, 200, 190)]
     im = np.zeros((4, 4, 4), np.uint8); im[..., 3] = 255
