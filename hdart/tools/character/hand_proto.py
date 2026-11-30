@@ -1,0 +1,524 @@
+"""Generic hands, a prototype (A11.16): one hand model made by script in Blender (blender/hand_model.py), posed
+(relaxed, grip), rendered from the puppet's two cameras, sized to a cut candidate from its own template.json and parts,
+toon-shaded in the build's skin colours (route A) and optionally given a light FLUX pass with the figure as the
+reference (route B), then swapped in for the hand parts in a rest pose and one walk frame. Nothing imports this module.
+
+    python -m hdart.tools.character.hand_proto [--builds halforc.male elf.female] [--no-flux] [--out DIR]
+
+Writes sheets + raw renders to <data>/work/review/2026-11-29-a11-hands/ (reads the data, writes only there).
+
+Code map: candidate / load (the cut candidate), measure (wrist width, hand length, skin + line colours, line width),
+render_passes (Blender), fit (the 2D map render px -> paint px), toon (passes -> RGBA layers on the canvas),
+swap / walk_frame (puppet composites), flux_route (route B), sheets (the review images), main.
+"""
+import argparse, json, math, subprocess, tempfile, time
+from pathlib import Path
+
+import numpy as np
+from PIL import Image, ImageDraw, ImageFilter
+
+from hdart.core import config
+from hdart.imaging import imageops
+from hdart.tools.character import rig, puppet as pp, puppet_template as pt, puppet_paint as ppaint
+
+S = rig.S
+SS = 4                                   # supersampling of the toon pass (lines are drawn at SS x, then box-filtered)
+CAMS = {"front": (35.0, 10.0), "back": (215.0, 10.0)}   # azimuth (deg, + = from the figure's left), elevation
+POSES = ("relaxed", "grip")
+LIGHT = np.array([-0.35, 0.55, 0.76])   # camera space (x right, y up, z to the viewer): from the upper left, in front
+OUT_DEFAULT = "work/review/2026-11-29-a11-hands"
+BUILDS = ("halforc.male", "elf.female")
+LOOK = {"halforc.male": ("semichibi", "green-skinned half-orc"), "elf.female": ("semichibi", "pale-skinned elf"),
+        "human.female": ("anime", "fair-skinned human")}
+DENOISE = (0.3, 0.45, 0.6)
+WEAPON = dict(lit=(168, 170, 176), shadow=(118, 120, 128), hl=(205, 207, 212))
+
+
+# ----------------------------------------------------------------------------- the candidate
+def candidate(build):
+    """The newest cut candidate of a build (its template.json has from.fitted)."""
+    root = config.data_dir() / "sprites" / "ai" / "paint" / build
+    for d in sorted((p for p in root.iterdir() if p.is_dir()), key=lambda p: p.stat().st_mtime, reverse=True):
+        t = d / "template.json"
+        if t.exists() and json.loads(t.read_text(encoding="utf-8")).get("from", {}).get("fitted"):
+            return d
+    raise FileNotFoundError(f"no fitted cut candidate for {build}")
+
+
+def load(build):
+    d = candidate(build)
+    spec = json.loads((d / "template.json").read_text(encoding="utf-8"))
+    parts, figs = {}, {}
+    for v in CAMS:
+        order = spec["views"][v]["order"]
+        parts[v] = {n: np.asarray(Image.open(d / "parts" / v / f"{n}.png").convert("RGBA")) for n in order}
+        figs[v] = Image.open(d / f"figure_{v}.png").convert("RGBA")
+    return dict(build=build, d=d, spec=spec, parts=parts, figs=figs)
+
+
+def side_of(view, arm):
+    """Which model hand ("L" / "R") a template arm is: armB is the image-right arm; the camera's right vector says
+    whether image right is the figure's left (+X)."""
+    az = math.radians(CAMS[view][0])
+    right_is_left = math.cos(az) > 0
+    return ("L" if right_is_left else "R") if arm == "armB" else ("R" if right_is_left else "L")
+
+
+# ----------------------------------------------------------------------------- measuring the build
+def _unit(v):
+    v = np.asarray(v, float); return v / (np.linalg.norm(v) + 1e-9)
+
+
+def _perp(t):
+    return np.array([-t[1], t[0]])
+
+
+def _run_width(mask, p, dirn, reach=120.0, step=0.5):
+    """Length of the run of `mask` through point p along dirn (px, paint canvas)."""
+    s = np.arange(-reach, reach + step, step)
+    q = p[None] + s[:, None] * dirn[None]
+    x, y = np.round(q[:, 0]).astype(int), np.round(q[:, 1]).astype(int)
+    ok = (x >= 0) & (y >= 0) & (x < mask.shape[1]) & (y < mask.shape[0])
+    on = np.zeros(len(s), bool); on[ok] = mask[y[ok], x[ok]]
+    i0 = int(np.argmin(np.abs(s)))
+    if not on[i0]:
+        idx = np.nonzero(on)[0]
+        if not len(idx):
+            return 0.0
+        i0 = idx[np.argmin(np.abs(idx - i0))]
+    a = i0
+    while a > 0 and on[a - 1]:
+        a -= 1
+    b = i0
+    while b < len(s) - 1 and on[b + 1]:
+        b += 1
+    return float((b - a + 1) * step)
+
+
+def measure(B, view, arm):
+    """Sizes and colours for one hand, from the candidate's template and parts only (paint px)."""
+    V = B["spec"]["views"][view]; P = B["parts"][view]
+    J = {k: np.array(V["joints"][arm][k], float) * S for k in ("pivot", "mid", "end", "tip")}
+    t = _unit(J["tip"] - J["end"]); fa = _unit(J["end"] - J["mid"])
+    lower, hand = P[f"{arm}.lower"][..., 3] > 128, P[f"{arm}.hand"][..., 3] > 128
+    # the forearm's width just above the wrist (the lower part alone: the hand's thumb would widen the run)
+    wrist = float(np.median([_run_width(lower, J["end"] - fa * k, _perp(fa)) for k in (5, 9, 13)]))
+    ys, xs = np.nonzero(hand)
+    rel = np.stack([xs, ys], 1) - J["end"]
+    own_w = float(np.percentile(rel @ _perp(t), 98) - np.percentile(rel @ _perp(t), 2)) if len(xs) else 0.0
+    # the template's `tip` sits mid-hand on cut figures (not at the fingertips): the hand's length is its own reach
+    # along end -> tip
+    own_l = float(np.percentile(rel @ t, 99)) if len(xs) else 0.0
+    # skin from the arm (upper + lower), the line from its outline
+    a = (P[f"{arm}.lower"][..., 3] > 200) | (P[f"{arm}.upper"][..., 3] > 200)
+    px =np.where((P[f"{arm}.lower"][..., 3:] > 200), P[f"{arm}.lower"][..., :3], P[f"{arm}.upper"][..., :3])
+    inner = imageops.erode_cross(a, 6)
+    skin = px[inner].astype(float)
+    lum = skin @ [0.299, 0.587, 0.114]
+    o = np.argsort(lum); skin, lum = skin[o], lum[o]; n = len(lum)
+    shadow = np.median(skin[int(n * 0.12): max(2, int(n * 0.38))], 0)   # not the darkest tail (lines, hair over the arm)
+    lit = np.median(skin[int(n * 0.55): int(n * 0.92)], 0)
+    hl = np.median(skin[int(n * 0.96):], 0)
+    if shadow @ [0.299, 0.587, 0.114] > 0.86 * (lit @ [0.299, 0.587, 0.114]):   # an evenly lit arm: no shadow tone
+        shadow = lit * np.array([0.8, 0.76, 0.8])                              # to sample, so darken the lit one
+    med = np.median(skin, 0)
+    lw = ppaint.line_width(a, px.astype(int), med, most=8)
+    ring = a & ~imageops.erode_cross(a, max(1, lw))
+    dark = ring & (px.astype(int).sum(-1) < 0.55 * med.sum())
+    line = np.median(px[dark].astype(float), 0) if dark.any() else np.array([30, 30, 30.0])
+    return dict(view=view, arm=arm, side=side_of(view, arm), end=J["end"].tolist(), tip=J["tip"].tolist(),
+                t=t.tolist(), wrist=round(wrist, 1), length=round(float(np.linalg.norm(J["tip"] - J["end"])), 1),
+                own_w=round(own_w, 1), own_l=round(own_l, 1), lw=int(max(2, lw)),
+                lit=lit.round().tolist(), shadow=shadow.round().tolist(), hl=hl.round().tolist(), line=line.round().tolist())
+
+
+# ----------------------------------------------------------------------------- Blender
+def render_passes(raw, res=768, ortho=1.6, girth=1.0, force=False):
+    """All poses x sides x views in one Blender run (cached in `raw`). Returns the seconds it took (0 if cached)."""
+    raw.mkdir(parents=True, exist_ok=True)
+    jobs = [dict(name=f"{v}_{p}_{s}", pose=p, side=s, az=CAMS[v][0], el=CAMS[v][1])
+            for v in CAMS for p in POSES for s in "LR"]
+    if not force and all((raw / f"{j['name']}.json").exists() for j in jobs):
+        return 0.0
+    cfg = dict(out=str(raw), res=res, ortho=ortho, girth=girth, jobs=jobs)
+    with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False, encoding="utf-8") as f:
+        json.dump(cfg, f)
+    t0 = time.time()
+    r = subprocess.run([config.blender(), "-b", "-P", str(config.ROOT / "blender" / "hand_model.py"), "--", "--jobs", f.name],
+                       capture_output=True, text=True)
+    if r.returncode or not all((raw / f"{j['name']}.json").exists() for j in jobs):
+        raise RuntimeError("Blender failed:\n" + (r.stdout or "")[-3000:] + (r.stderr or "")[-2000:])
+    return time.time() - t0
+
+
+def passes(raw, name):
+    info = json.loads((raw / f"{name}.json").read_text())
+    def nz(tag):
+        n = np.asarray(Image.open(raw / f"{name}.{tag}_n.png").convert("RGBA")).astype(np.float32) / 255
+        z = np.asarray(Image.open(raw / f"{name}.{tag}_z.png")).astype(np.float32)
+        z = z / (65535.0 if z.max() > 255 else 255.0)
+        return n[..., 3] > 0.5, n[..., :3] * 2 - 1, info["z_lo"] + z * info["z_span"]
+    out = dict(info=info, hand=nz("hand"))
+    if info["pose"] == "grip":
+        out["cyl"] = nz("cyl")
+    return out
+
+
+# ----------------------------------------------------------------------------- 2D fit
+def fit(relaxed, m):
+    """The map render px -> paint px for one hand: the wrist onto `end`, the hand's axis along end -> tip; scaled along
+    the axis so the relaxed hand's reach matches the template's hand length, across so the wrist stub's width matches
+    the forearm's width at the wrist. Returns dict(W, a, c, end, t, n, sa, sc, ...)."""
+    pts = relaxed["info"]["pts"]
+    W, A, Sb = (np.array(pts[k][:2]) for k in ("wrist", "axis", "stub"))
+    a = _unit(A - W); c = _perp(a)
+    mask = relaxed["hand"][0]
+    ys, xs = np.nonzero(mask)
+    reach = float(np.percentile((np.stack([xs, ys], 1) - W) @ a, 99.7))
+    stub_w = _run_width(mask, Sb, c, reach=400)
+    end, t = np.array(m["end"]), np.array(m["t"])
+    sa, sc = m["own_l"] / reach, m["wrist"] / stub_w
+    return dict(W=W, a=a, c=c, end=end, t=t, n=_perp(t), sa=sa, sc=sc, reach=reach, stub_w=stub_w)
+
+
+def to_canvas(F, p):
+    p = np.asarray(p, float) - F["W"]
+    return F["end"] + np.outer(p @ F["a"], F["t"]) * F["sa"] + np.outer(p @ F["c"], F["n"]) * F["sc"] \
+        if p.ndim == 2 else F["end"] + (p @ F["a"]) * F["sa"] * F["t"] + (p @ F["c"]) * F["sc"] * F["n"]
+
+
+def from_canvas(F, q):
+    """Canvas px (N, 2) -> render px (N, 2)."""
+    q = np.asarray(q, float) - F["end"]
+    return F["W"] + np.outer((q @ F["t"]) / F["sa"], F["a"]) + np.outer((q @ F["n"]) / F["sc"], F["c"])
+
+
+# ----------------------------------------------------------------------------- toon
+def _dil(m, r):
+    """Dilate a bool mask by about r px (octagon: alternating cross and square steps)."""
+    m = m.copy()
+    for i in range(int(round(r))):
+        if i % 2:
+            m = np.asarray(Image.fromarray(m.astype(np.uint8) * 255).filter(ImageFilter.MaxFilter(3))) > 0
+        else:
+            m = imageops.grow_cross(m, 1)
+    return m
+
+
+def _ero(m, r):
+    return ~_dil(~m, r)
+
+
+def _sample(F, box, arr_list, res):
+    """Warp render-space arrays onto the SS x grid of canvas box (x0, y0, x1, y1), nearest neighbour."""
+    x0, y0, x1, y1 = box
+    gx, gy = np.meshgrid(x0 + (np.arange((x1 - x0) * SS) + 0.5) / SS, y0 + (np.arange((y1 - y0) * SS) + 0.5) / SS)
+    q = np.stack([gx.ravel(), gy.ravel()], 1)
+    p = np.round(from_canvas(F, q)).astype(int)
+    ok = (p[:, 0] >= 0) & (p[:, 1] >= 0) & (p[:, 0] < res) & (p[:, 1] < res)
+    px, py = np.clip(p[:, 0], 0, res - 1), np.clip(p[:, 1], 0, res - 1)
+    out = []
+    for arr in arr_list:
+        v = arr[py, px]
+        if arr.dtype == bool:
+            v = v & ok
+        out.append(v.reshape(gx.shape + arr.shape[2:]))
+    return out
+
+
+def _shade(mask, N, Z, cols, lw_ss, inner_ss):
+    """Toon: 3 skin levels by N . LIGHT, a silhouette line inside the edge, thinner lines at depth steps and creases."""
+    d = N @ (LIGHT / np.linalg.norm(LIGHT))
+    img = np.zeros(mask.shape + (4,), np.float32)
+    lit, sh, hl, line = (np.array(cols[k], np.float32) for k in ("lit", "shadow", "hl", "line"))
+    img[..., :3] = np.where((d > 0.08)[..., None], lit, sh)
+    img[..., :3] = np.where((d > 0.86)[..., None], hl, img[..., :3])
+    img[..., 3] = mask * 255
+    edge = mask & ~_ero(mask, lw_ss)
+    # depth steps: mark the farther side, then widen
+    Zm = np.where(mask, Z, np.inf)
+    st = np.zeros_like(mask)
+    for ax in (0, 1):
+        for sgn in (1, -1):
+            nb = np.roll(Zm, sgn, ax)
+            st |= mask & np.isfinite(nb) & (Zm - nb > 0.035)
+    # creases: neighbouring normals that turn sharply (fused fingers, the thumb against the palm)
+    cr = np.zeros_like(mask)
+    k = max(1, SS // 2)
+    for ax in (0, 1):
+        nb = np.roll(N, k, ax); nm = np.roll(mask, k, ax)
+        cr |= mask & nm & ((N * nb).sum(-1) < 0.35)
+    inner = _dil(st | cr, inner_ss) & mask
+    img[edge | inner, :3] = line
+    return img
+
+
+def toon(B, view, arm, m, R, F, cols=None):
+    """One hand's layers on the paint canvas (RGBA uint8 each): hand (whole), and for a grip: under, weapon, fingers
+    (draw under < weapon < fingers; fingers = the hand minus where it is behind the weapon)."""
+    cols = cols or m
+    res = R["info"]["res"]
+    masks = [R["hand"][0]] + ([R["cyl"][0]] if "cyl" in R else [])
+    pts = np.concatenate([np.argwhere(mk)[:, ::-1] for mk in masks])
+    lo, hi = pts.min(0), pts.max(0)
+    corners = to_canvas(F, np.array([[lo[0], lo[1]], [hi[0], lo[1]], [lo[0], hi[1]], [hi[0], hi[1]]], float))
+    x0, y0 = np.floor(corners.min(0)).astype(int) - 6
+    x1, y1 = np.ceil(corners.max(0)).astype(int) + 6
+    box = (x0, y0, x1, y1)
+    lw_ss = m["lw"] * SS; in_ss = max(1.5, 0.3 * m["lw"] * SS)
+    H, NH, ZH = _sample(F, box, list(R["hand"]), res)
+    # clip the wrist stub a little above the wrist (the forearm is drawn over the hand anyway)
+    gx, gy = np.meshgrid(x0 + (np.arange((x1 - x0) * SS) + 0.5) / SS, y0 + (np.arange((y1 - y0) * SS) + 0.5) / SS)
+    along = (gx - F["end"][0]) * F["t"][0] + (gy - F["end"][1]) * F["t"][1]
+    H = H & (along > -0.6 * m["wrist"])
+    layers = {"hand": _shade(H, NH, ZH, cols, lw_ss, in_ss)}
+    if "cyl" in R:
+        C, NC, ZC = _sample(F, box, list(R["cyl"]), res)
+        layers["weapon"] = _shade(C, NC, ZC, dict(WEAPON, line=cols["line"]), lw_ss, in_ss)
+        behind = H & C & (ZH > ZC)
+        fing = layers["hand"].copy(); fing[behind, 3] = 0
+        layers["under"], layers["fingers"] = layers["hand"], fing
+    out = {}
+    for k, im in layers.items():
+        small = Image.fromarray(im.clip(0, 255).astype(np.uint8)).resize((x1 - x0, y1 - y0), Image.BOX)
+        cv = Image.new("RGBA", (rig.N, rig.N)); cv.paste(small, (int(x0), int(y0)))
+        out[k] = np.asarray(cv)
+    if "cyl" in R:
+        cv = Image.new("RGBA", (rig.N, rig.N))
+        for k in ("under", "weapon", "fingers"):
+            cv.alpha_composite(Image.fromarray(out[k]))
+        out["held"] = np.asarray(cv)
+    out["box"] = box
+    return out
+
+
+# ----------------------------------------------------------------------------- composites
+def swap(B, view, hands):
+    """The parts of a view with hand parts replaced ({part: rgba}); returns the composed rest pose (RGBA, 1152)."""
+    order = B["spec"]["views"][view]["order"]
+    parts = dict(B["parts"][view]); parts.update(hands)
+    return np.asarray(rig.compose({n: (parts[n], None, None) for n in order}, order)), parts
+
+
+def walk_frame(B, view, parts, phase=0.25):
+    order = B["spec"]["views"][view]["order"]
+    P = rig.pivots(B["spec"], view, parts)
+    B2, pieces = pt.rig_from(pt.rig_from_spec(B["spec"], view), P); B2["rigid"] = (pieces, order)
+    return pp.render(B2, view, phase)
+
+
+# ----------------------------------------------------------------------------- route B
+def _tile_box(c, half=112):
+    c = np.round(c).astype(int)
+    return (c[0] - half, c[1] - half, c[0] + half, c[1] + half)
+
+
+def flux_route(B, view, comps, hand_alpha, centres, denoise, seed=7, tile=512, cache=None):
+    """Route B: the four swapped hands of a view (relaxed / grip x far / near) tiled 2 x 2, one FLUX img2img with the
+    figure as the reference, mask = the hands grown a little. Returns {pose: rgba composite} with the repainted colour
+    inside the route-A silhouettes (the silhouette itself stays)."""
+    from hdart.core import comfy
+    look, who = LOOK[B["build"]]
+    keys = [(p, a) for p in POSES for a in ("far", "near")]
+    init = Image.new("RGB", (2 * tile, 2 * tile), (255, 255, 255)); mask = np.zeros((2 * tile, 2 * tile), np.float32)
+    for i, (p, a) in enumerate(keys):
+        bx = _tile_box(centres[a])
+        crop = Image.new("RGBA", (bx[2] - bx[0],) * 2, (255, 255, 255, 255))
+        crop.alpha_composite(Image.fromarray(comps[p]).crop(bx))
+        init.paste(crop.convert("RGB").resize((tile, tile), Image.LANCZOS), ((i % 2) * tile, (i // 2) * tile))
+        ha = Image.fromarray(hand_alpha[(p, a)]).crop(bx).resize((tile, tile), Image.BILINEAR)
+        hm = np.asarray(ha) > 100
+        hm = np.asarray(Image.fromarray((_dil(hm, 10) * 255).astype(np.uint8)).filter(ImageFilter.GaussianBlur(4))) / 255
+        mask[(i // 2) * tile:(i // 2 + 1) * tile, (i % 2) * tile:(i % 2 + 1) * tile] = hm
+    prompt = (f"four close-ups of a {look} cartoon {who}'s hand, clean dark ink outline, simple cel shading in two "
+              f"tones, painted in exactly the same style and colours as the reference character, plain white background")
+    ref = Image.new("RGB", B["figs"][view].size, (255, 255, 255)); ref.paste(B["figs"][view], mask=B["figs"][view].split()[3])
+    if cache is not None and Path(cache).exists():   # a FLUX output kept from an earlier run (GPU is shared)
+        out = Image.open(cache)
+    else:
+        out = comfy.img2img(init, prompt, seed=seed, denoise=denoise, refs=[ref], mask=mask, prefix="hdart/a11_hands")
+    out = np.asarray(out.convert("RGB").resize((2 * tile, 2 * tile), Image.LANCZOS))
+    res = {p: comps[p].copy() for p in POSES}
+    for i, (p, a) in enumerate(keys):
+        bx = _tile_box(centres[a]); w = bx[2] - bx[0]
+        t = out[(i // 2) * tile:(i // 2 + 1) * tile, (i % 2) * tile:(i % 2 + 1) * tile]
+        t = np.asarray(Image.fromarray(t).resize((w, w), Image.LANCZOS))
+        ha = hand_alpha[(p, a)][bx[1]:bx[3], bx[0]:bx[2]] > 0
+        sub = res[p][bx[1]:bx[3], bx[0]:bx[2]]
+        sub[..., :3] = np.where(ha[..., None], t, sub[..., :3])
+    return res, Image.fromarray(out), init, Image.fromarray((mask * 255).astype(np.uint8))
+
+
+# ----------------------------------------------------------------------------- sheets
+def _on(rgba, bg=(236, 233, 228)):
+    im = Image.fromarray(rgba) if isinstance(rgba, np.ndarray) else rgba
+    b = Image.new("RGBA", im.size, bg + (255,)); b.alpha_composite(im.convert("RGBA")); return b.convert("RGB")
+
+
+def _zoom(img, c, half, z):
+    bx = _tile_box(c, half)
+    return _on(np.asarray(img)).crop(bx).resize((int(2 * half * z),) * 2, Image.LANCZOS)
+
+
+def _label(im, text, xy=(6, 4), fill=(20, 20, 20)):
+    ImageDraw.Draw(im).multiline_text(xy, text, fill=fill, spacing=2)
+    return im
+
+
+def _grid(cells, cols, pad=8, bg=(250, 250, 250)):
+    w = max(c.width for c in cells); h = max(c.height for c in cells); rows = (len(cells) + cols - 1) // cols
+    sh = Image.new("RGB", (cols * (w + pad) + pad, rows * (h + pad) + pad), bg)
+    for i, c in enumerate(cells):
+        sh.paste(c, (pad + (i % cols) * (w + pad), pad + (i // cols) * (h + pad)))
+    return sh
+
+
+def _figbox(rgba, pad=20):
+    a = np.asarray(rgba)[..., 3] > 0; ys, xs = np.nonzero(a)
+    return (xs.min() - pad, ys.min() - pad, xs.max() + pad, ys.max() + pad)
+
+
+# ----------------------------------------------------------------------------- main
+def route_a(B, v, raw):
+    """Route A for one view from the passes in `raw`: both hands measured, fitted, toon-shaded and swapped in."""
+    ms = {arm: measure(B, v, arm) for arm in ("armA", "armB")}
+    near = {"armB": "near", "armA": "far"}
+    hands, held, alpha, centres, nums = {p: {} for p in POSES}, {}, {}, {}, {}
+    for arm, m in ms.items():
+        Rr = passes(raw, f"{v}_relaxed_{m['side']}")
+        F = fit(Rr, m)
+        centres[near[arm]] = np.array(m["end"]) + np.array(m["t"]) * m["own_l"] * 0.45
+        for p in POSES:
+            R = Rr if p == "relaxed" else passes(raw, f"{v}_{p}_{m['side']}")
+            L = toon(B, v, arm, m, R, F)
+            hands[p][f"{arm}.hand"] = L["held"] if p == "grip" else L["hand"]
+            alpha[(p, near[arm])] = L["hand"][..., 3]
+            if p == "grip":
+                held[arm] = L
+        nums[arm] = dict({k: m[k] for k in ("side", "wrist", "length", "own_w", "own_l", "lw", "lit", "shadow", "line")},
+                         near=near[arm], sa=round(F["sa"], 4), sc=round(F["sc"], 4),
+                         stub_w_render=round(F["stub_w"], 1), reach_render=round(F["reach"], 1))
+    comps, partsets = {}, {}
+    for p in POSES:
+        comps[p], partsets[p] = swap(B, v, hands[p])
+    return dict(comps=comps, partsets=partsets, alpha=alpha, centres=centres, held=held, nums=nums)
+
+
+def run_build(B, raw, out, flux=True, half=75, z=2.4):
+    """Everything for one build: returns its numbers and the cells the extremes sheet needs."""
+    nums, ext = {}, {}
+    # one model, stretched: the girth-1 render fitted in 2D; then the girth that makes the 2D stretch about even
+    base = {v: route_a(B, v, raw / "g1.00") for v in CAMS}
+    ratio = float(np.median([n["sc"] / n["sa"] for v in CAMS for n in base[v]["nums"].values()]))
+    g = round(float(np.clip(ratio, 0.8, 2.0)) * 20) / 20
+    rawg = raw / f"g{g:.2f}"
+    secs = render_passes(rawg, girth=g)
+    nums["girth"] = dict(ratio_at_g1=round(ratio, 3), girth=g, blender_s=round(secs, 1))
+    print(f"[hands] {B['build']}: across / along at girth 1 = {ratio:.2f} -> girth {g}", flush=True)
+    for v in CAMS:
+        RA = route_a(B, v, rawg)
+        comps, partsets, alpha, centres, held = (RA[k] for k in ("comps", "partsets", "alpha", "centres", "held"))
+        for arm, n in RA["nums"].items():
+            nums[f"{v}.{arm}"] = dict(n, stretched_g1=dict(sa=base[v]["nums"][arm]["sa"], sc=base[v]["nums"][arm]["sc"]))
+        own = np.asarray(rig.compose({n: (B["parts"][v][n], None, None) for n in B["spec"]["views"][v]["order"]},
+                                     B["spec"]["views"][v]["order"]))
+        # grip layers, saved for later use (under < weapon < fingers)
+        (out / "layers").mkdir(parents=True, exist_ok=True)
+        for arm, L in held.items():
+            for k in ("under", "weapon", "fingers"):
+                imageops.save(Image.fromarray(L[k]).crop(L["box"]), out / "layers" / f"{B['build']}_{v}_{arm}_{k}.png")
+        bres = {}
+        if flux:
+            for dn in DENOISE:
+                r, raw_out, init, mk = flux_route(B, v, comps, alpha, centres, dn,
+                                                  cache=out / "raw" / f"{B['build']}_{v}_flux_{dn:.2f}.png")
+                bres[dn] = r
+                raw_out.save(out / "raw" / f"{B['build']}_{v}_flux_{dn:.2f}.png")
+                if dn == DENOISE[0]:
+                    init.save(out / "raw" / f"{B['build']}_{v}_flux_init.png"); mk.save(out / "raw" / f"{B['build']}_{v}_flux_mask.png")
+        # sheet: rows relaxed / grip; cells own | A | B..; each cell = far over near
+        cells = []
+        heads = ["own (figure)", "route A (toon)"] + [f"route B (FLUX {dn})" for dn in bres]
+        for p in POSES:
+            cols_ = [B["figs"][v], comps[p]] + [bres[dn][p] for dn in bres]
+            for i, src in enumerate(cols_):
+                far, nr = _zoom(src, centres["far"], half, z), _zoom(src, centres["near"], half, z)
+                cell = Image.new("RGB", (far.width, far.height * 2 + 4), (255, 255, 255))
+                cell.paste(far, (0, 0)); cell.paste(nr, (0, far.height + 4))
+                cells.append(_label(cell, f"{p}: {heads[i]}\nfar (top) / near"))
+        top = _grid(cells, len(heads))
+        fb = _figbox(B["figs"][v])
+        whole = [(B["figs"][v], "figure"), (own, "own parts, rest"), (comps["relaxed"], "A relaxed, rest"),
+                 (comps["grip"], "A grip, rest")]
+        if bres:
+            whole.append((bres[DENOISE[1]]["grip"], f"B {DENOISE[1]} grip, rest"))
+        whole += [(walk_frame(B, v, B["parts"][v]), "own, walk frame"), (walk_frame(B, v, partsets["grip"]), "A grip, walk frame")]
+        wc = []
+        for im, lab in whole:
+            imr = im if isinstance(im, Image.Image) else Image.fromarray(im)
+            if imr.width != rig.N:
+                imr = imr.resize((rig.N, rig.N), Image.LANCZOS)
+            c = _on(imr).crop(fb); c = c.resize((300, int(300 * c.height / c.width)), Image.LANCZOS)
+            wc.append(_label(c, lab))
+        bottom = _grid(wc, len(wc))
+        sheet = Image.new("RGB", (max(top.width, bottom.width), top.height + bottom.height + 30), (250, 250, 250))
+        sheet.paste(top, (0, 0)); sheet.paste(bottom, (0, top.height + 30))
+        n = nums[f"{v}.armB"]; f_ = nums[f"{v}.armA"]
+        _label(sheet, f"{B['build']} {v} ({B['d'].name}) | near: wrist {n['wrist']} px, length {n['length']} px, scale along {n['sa']:.3f} "
+                      f"across {n['sc']:.3f} | far: wrist {f_['wrist']}, length {f_['length']}, {f_['sa']:.3f} / {f_['sc']:.3f} | line {n['lw']} px",
+               (8, top.height + 8))
+        imageops.save(sheet, out / f"sheet_{B['build']}_{v}.png")
+        if v == "front":
+            ext = dict(own=B["figs"][v], A1=base[v]["comps"], A=comps, B=bres.get(DENOISE[1]), c=centres["near"],
+                       n=nums[f"{v}.armB"], f=nums[f"{v}.armA"], g=nums["girth"])
+    return nums, ext
+
+
+def extremes(exts, out, half=75, z=2.4):
+    cols = []
+    for build, e in exts.items():
+        cells = []
+        for p in POSES:
+            srcs = [("own", e["own"]), ("A, one model stretched", e["A1"][p]), (f"A, girth {e['g']['girth']}", e["A"][p])] + \
+                ([(f"B {DENOISE[1]} (on girth)", e["B"][p])] if e["B"] else [])
+            for lab, src in srcs:
+                cells.append(_label(_zoom(src, e["c"], half, z), f"{build} {p}: {lab}"))
+        g = _grid(cells, len(cells) // 2)
+        txt = Image.new("RGB", (g.width, 60), (250, 250, 250))
+        n, f = e["n"], e["f"]
+        s1 = n["stretched_g1"]
+        _label(txt, f"{build}, near hand (front): wrist {n['wrist']} px, hand length {n['own_l']} px (end->tip {n['length']}), "
+                    f"own hand {n['own_w']} px wide, line {n['lw']} px\n"
+                    f"one model (girth 1): scale along {s1['sa']:.3f}, across {s1['sc']:.3f} (across/along {s1['sc'] / s1['sa']:.2f})\n"
+                    f"girth {e['g']['girth']} model: along {n['sa']:.3f}, across {n['sc']:.3f} (across/along {n['sc'] / n['sa']:.2f}); "
+                    f"far hand: wrist {f['wrist']}, length {f['own_l']}", (8, 6))
+        col = Image.new("RGB", (g.width, g.height + txt.height), (250, 250, 250)); col.paste(g, (0, 0)); col.paste(txt, (0, g.height))
+        cols.append(col)
+    sh = _grid(cols, len(cols), pad=16)
+    imageops.save(sh, out / "extremes.png")
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--builds", nargs="*", default=list(BUILDS))
+    ap.add_argument("--no-flux", action="store_true")
+    ap.add_argument("--out", default=None)
+    ap.add_argument("--rerender", action="store_true")
+    a = ap.parse_args(argv)
+    out = Path(a.out) if a.out else config.data_dir() / OUT_DEFAULT
+    (out / "raw").mkdir(parents=True, exist_ok=True)
+    secs = render_passes(out / "raw" / "passes" / "g1.00", force=a.rerender)
+    print(f"[hands] blender {secs:.1f} s for {len(CAMS) * len(POSES) * 2} hands", flush=True)
+    allnums, exts = {"blender_s": round(secs, 1)}, {}
+    for b in a.builds:
+        B = load(b)
+        nums, ext = run_build(B, out / "raw" / "passes", out, flux=not a.no_flux and b in BUILDS)
+        allnums[b] = dict(candidate=B["d"].name, **nums); exts[b] = ext
+        print(f"[hands] {b} done", flush=True)
+    if any(b in BUILDS for b in exts):
+        extremes({b: e for b, e in exts.items() if b in BUILDS}, out)
+    (out / "numbers.json").write_text(json.dumps(allnums, indent=1))
+
+
+if __name__ == "__main__":
+    main()

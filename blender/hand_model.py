@@ -1,0 +1,333 @@
+"""A generic hand made by script (palm, four fingers, thumb, wrist stub), posed and rendered as passes for the hand
+prototype (A11.16, hdart/tools/character/hand_proto.py).
+
+    blender -b -P hand_model.py -- --jobs <jobs.json>
+
+jobs.json: {"out": dir, "res": 768, "ortho": 1.6, "voxel": 0.007, "girth": 1.0,
+            "jobs": [{"name", "pose": "relaxed"|"grip", "side": "L"|"R", "az": deg, "el": deg}, ...]}
+
+Per job, in <out>:
+  <name>.hand_n.png   hand alone: camera-space normal * 0.5 + 0.5 (x right, y up, z to the viewer), alpha = coverage
+  <name>.hand_z.png   hand alone: view depth, 16-bit grey (background 0; coverage is the normal pass's alpha), value = (depth - (DIST - 1)) / 2 (model units: hand length = 1)
+  <name>.cyl_n.png / <name>.cyl_z.png   the grip cylinder alone (grip pose only), same encoding
+  <name>.json         camera basis and the projected key points (wrist, axis point at w = 1, cylinder axis ends, their
+                      depths), so the 2D side can place and layer the passes without guessing.
+
+Model space (u, v, w), hand length 1: w along the fingers (0 = wrist), u across the palm (thumb side +), v the palm
+normal (palm side +). A left hand hangs at the figure's side: w -> -Z, u -> -Y (thumb forward), v -> -X (palm to the
+thigh); the right hand is its mirror (v -> +X). The figure faces -Y; a camera at azimuth az looks from
+(sin az, -cos az) (az > 0: from the figure's left), raised by el.
+"""
+import json
+import math
+import os
+import sys
+
+import bmesh
+import bpy
+from mathutils import Matrix, Vector
+
+DIST = 10.0
+
+# ---------------------------------------------------------------------------- the hand, as joint chains (model units)
+# fingers: knuckle (u, w), spread (deg, + = toward the thumb side), segment lengths, radii at knuckle .. tip
+FINGERS = {
+    "index":  dict(k=(0.150, 0.445), spread=5.0,  seg=(0.235, 0.150, 0.125), r=(0.050, 0.046, 0.042, 0.037)),
+    "middle": dict(k=(0.048, 0.465), spread=1.0,  seg=(0.255, 0.165, 0.135), r=(0.052, 0.048, 0.044, 0.038)),
+    "ring":   dict(k=(-0.054, 0.445), spread=-3.0, seg=(0.235, 0.155, 0.125), r=(0.049, 0.045, 0.041, 0.036)),
+    "pinky":  dict(k=(-0.150, 0.405), spread=-8.0, seg=(0.180, 0.120, 0.105), r=(0.043, 0.039, 0.036, 0.032)),
+}
+# flex per joint (MCP, PIP, DIP) in degrees, toward the palm (+v)
+POSES = {
+    "relaxed": dict(flex={"index": (18, 32, 16), "middle": (22, 38, 18), "ring": (26, 42, 20), "pinky": (30, 46, 22)},
+                    thumb=[(0.125, 0.030, 0.090), (0.230, 0.085, 0.235), (0.275, 0.125, 0.365), (0.270, 0.150, 0.470)]),
+    "grip":    dict(wrap=True),      # fingers and thumb are wrapped round the grip cylinder (wrap_chain, grip_thumb)
+}
+THUMB_R = (0.068, 0.060, 0.052, 0.044)
+# semichibi proportions: the realistic chain above with shorter, thicker fingers (cut figures' hands are about 2 wrist
+# widths long, a real hand about 3.5)
+FL, FR, TL, KU = 0.8, 1.05, 0.85, 1.15   # KU: knuckles (and the palm) wider, so thicker fingers keep a gap
+# the grip cylinder: centre, axis (tilted across the palm: higher on the index side), radius, length
+CYL = dict(c=(0.0, 0.0, 0.43), axis=(1.0, 0.0, 0.22), r=0.075, length=1.7)   # c[1] is set by grip_cyl
+
+
+def grip_cyl(g):
+    """The cylinder against the palm: its centre just off the palm surface (the palm is 0.06 g thick on each side)."""
+    CYL["c"] = (0.0, 0.06 * g + CYL["r"] + 0.012, CYL["c"][2])
+
+
+def _cw(u):
+    """The cylinder axis centre (v, w) in the plane of a finger at u (the axis is tilted: w grows with u)."""
+    ax = Vector(CYL["axis"]).normalized()
+    return CYL["c"][1], CYL["c"][2] + u * ax.z / ax.x
+
+
+def wrap_chain(u0, w0, segs, rads):
+    """A finger curled round the cylinder: each joint placed at the cylinder radius + the finger's radius from the axis,
+    going round (palm side) from the knuckle; the finger stays in its plane u = u0."""
+    cv, cw = _cw(u0)
+    pts, p = [Vector((u0, 0.0, w0))], (w0, 0.0)
+    phi_prev = math.atan2(p[1] - cv, p[0] - cw)
+    for seg, r in zip(segs, rads[1:]):
+        D = CYL["r"] + r + 0.006
+        dx, dy = cw - p[0], cv - p[1]; dd = math.hypot(dx, dy)
+        best = None
+        if abs(seg - D) <= dd <= seg + D and dd > 1e-6:
+            a = (seg * seg - D * D + dd * dd) / (2 * dd); h = math.sqrt(max(0.0, seg * seg - a * a))
+            mx, my = p[0] + a * dx / dd, p[1] + a * dy / dd
+            for s in (1, -1):
+                q = (mx - s * h * dy / dd, my + s * h * dx / dd)
+                phi = math.atan2(q[1] - cv, q[0] - cw)
+                while phi < phi_prev - 1e-6:
+                    phi += 2 * math.pi
+                if best is None or phi > best[0]:
+                    best = (phi, q)
+        if best is None:      # out of reach: bend 60 degrees toward the palm side and go on
+            ang = math.atan2(p[1] - pts[-2][1], p[0] - pts[-2][2]) if len(pts) > 1 else 0.0
+            ang += math.radians(60)
+            q = (p[0] + seg * math.cos(ang), p[1] + seg * math.sin(ang)); best = (phi_prev, q)
+        phi_prev, p = best[0], best[1]
+        pts.append(Vector((u0, p[1], p[0])))
+    return pts
+
+
+def grip_thumb(g):
+    """The thumb over the fingers, round the far side of the cylinder (model units, before the side mirror)."""
+    cv, cw = _cw(0.12 * g)
+    R, rt = CYL["r"], THUMB_R[2] * g * FR
+    return [Vector((0.125 * g, 0.03, 0.09)), Vector((0.215 * g, 0.10 * g, 0.24)),
+            Vector((0.17 * g, cv + R * 0.55 + rt, cw - 0.05)), Vector((0.07 * g, cv + R * 0.75 + rt, cw + 0.03))]
+
+
+def args():
+    a = sys.argv[sys.argv.index("--") + 1:] if "--" in sys.argv else []
+    return {a[i].lstrip("-"): a[i + 1] for i in range(0, len(a), 2)}
+
+
+def finger_chain(f, flex):
+    """Joint points (u, v, w) of one finger: knuckle, PIP, DIP, tip."""
+    u0, w0 = f["k"]
+    sp = math.radians(f["spread"])
+    d_uw = Vector((math.sin(sp), 0.0, math.cos(sp)))      # the finger's straight direction (u, v, w)
+    pts, p, ang = [Vector((u0, 0.0, w0))], Vector((u0, 0.0, w0)), 0.0
+    for seg, fl in zip(f["seg"], flex):
+        ang += math.radians(fl)
+        d = d_uw * math.cos(ang) + Vector((0.0, 1.0, 0.0)) * math.sin(ang)
+        p = p + d * seg
+        pts.append(p.copy())
+    return pts
+
+
+def capsule(bm, a, b, ra, rb, seg=16):
+    """A tapered capsule a -> b (spheres at both ends, a cone between) added to bmesh bm."""
+    for p, r in ((a, ra), (b, rb)):
+        bmesh.ops.create_uvsphere(bm, u_segments=seg, v_segments=seg // 2 + 2, radius=r, matrix=Matrix.Translation(p))
+    d = b - a
+    L = d.length
+    if L < 1e-6:
+        return
+    q = d.normalized().to_track_quat("Z", "Y")
+    m = Matrix.Translation((a + b) / 2) @ q.to_matrix().to_4x4()
+    bmesh.ops.create_cone(bm, cap_ends=True, segments=seg, radius1=ra, radius2=rb, depth=L, matrix=m)
+
+
+def palm(bm, g):
+    """The palm (+ wrist stub) as a convex hull of a point cloud; the remesh and smooth round it off."""
+    pts = []
+    for w, hw, ht in ((-0.22, 0.135, 0.075), (-0.05, 0.135, 0.072), (0.04, 0.145, 0.070)):   # wrist stub (elliptic)
+        for k in range(16):
+            t = 2 * math.pi * k / 16
+            pts.append((hw * math.cos(t) * g, ht * math.sin(t) * g, w))
+    for u, w in ((0.150, 0.43), (0.048, 0.45), (-0.054, 0.43), (-0.150, 0.39), (0.17, 0.30), (-0.17, 0.27),
+                 (0.165, 0.14), (-0.155, 0.12)):
+        for v in (-0.058, 0.062):
+            pts.append((u * g * KU, v * g, w))
+    pts += [(0.14 * g, 0.085 * g, 0.17), (-0.13 * g, 0.082 * g, 0.20), (0.0, 0.07 * g, 0.30)]   # thenar, hypothenar, cup
+    verts = [bm.verts.new(p) for p in pts]
+    bmesh.ops.convex_hull(bm, input=verts)
+
+
+def build_hand(pose, g=1.0):
+    bm = bmesh.new()
+    palm(bm, g)
+    P = POSES[pose]
+    for name, f in FINGERS.items():
+        f2 = dict(f, k=(f["k"][0] * g * KU, f["k"][1]), seg=[s * FL for s in f["seg"]])
+        r = [x * g * FR for x in f["r"]]
+        ch = wrap_chain(f2["k"][0], f2["k"][1], f2["seg"], r) if P.get("wrap") else finger_chain(f2, P["flex"][name])
+        capsule(bm, ch[0] - Vector((0, 0, 0.06)), ch[0], r[0] * 1.05, r[0])       # metacarpal head into the palm
+        for i in range(3):
+            capsule(bm, ch[i], ch[i + 1], r[i], r[i + 1])
+    if P.get("wrap"):
+        th = grip_thumb(g)
+    else:
+        th0 = Vector(P["thumb"][0])
+        th = [th0 + (Vector(p) - th0) * TL for p in P["thumb"]]
+        th = [Vector((p[0] * g, p[1] * (1 + 0.5 * (g - 1)), p[2])) for p in th]
+    for i in range(3):
+        capsule(bm, th[i], th[i + 1], THUMB_R[i] * g * FR, THUMB_R[i + 1] * g * FR)
+    me = bpy.data.meshes.new("hand")
+    bm.to_mesh(me)
+    bm.free()
+    ob = bpy.data.objects.new("hand", me)
+    bpy.context.scene.collection.objects.link(ob)
+    rm = ob.modifiers.new("remesh", "REMESH")
+    rm.mode, rm.voxel_size, rm.use_smooth_shade = "VOXEL", VOXEL, True
+    sm = ob.modifiers.new("smooth", "SMOOTH")
+    sm.factor, sm.iterations = 0.8, 6
+    return ob
+
+
+def build_cyl():
+    c, ax = Vector(CYL["c"]), Vector(CYL["axis"]).normalized()
+    bm = bmesh.new()
+    q = ax.to_track_quat("Z", "Y")
+    bmesh.ops.create_cone(bm, cap_ends=True, segments=48, radius1=CYL["r"], radius2=CYL["r"], depth=CYL["length"],
+                          matrix=Matrix.Translation(c) @ q.to_matrix().to_4x4())
+    me = bpy.data.meshes.new("cyl")
+    bm.to_mesh(me)
+    bm.free()
+    for p in me.polygons:
+        p.use_smooth = True
+    ob = bpy.data.objects.new("cyl", me)
+    bpy.context.scene.collection.objects.link(ob)
+    return ob
+
+
+def side_matrix(side):
+    """Model (u, v, w) -> world. Left: u -> -Y, v -> -X, w -> -Z; right: mirrored in X (v -> +X)."""
+    sx = -1.0 if side == "L" else 1.0
+    return Matrix(((0, sx, 0, 0), (-1, 0, 0, 0), (0, 0, -1, 0), (0, 0, 0, 1)))
+
+
+# ---------------------------------------------------------------------------- materials
+def mat_normal():
+    m = bpy.data.materials.new("n")
+    m.use_nodes = True
+    nt = m.node_tree
+    nt.nodes.clear()
+    geo = nt.nodes.new("ShaderNodeNewGeometry")
+    vt = nt.nodes.new("ShaderNodeVectorTransform")
+    vt.vector_type, vt.convert_from, vt.convert_to = "NORMAL", "WORLD", "CAMERA"
+    mul = nt.nodes.new("ShaderNodeVectorMath")
+    mul.operation = "MULTIPLY_ADD"
+    mul.inputs[1].default_value = (0.5, 0.5, -0.5)    # Blender camera space looks down -Z: flip z so + = to the viewer
+    mul.inputs[2].default_value = (0.5, 0.5, 0.5)
+    em = nt.nodes.new("ShaderNodeEmission")
+    out = nt.nodes.new("ShaderNodeOutputMaterial")
+    nt.links.new(geo.outputs["Normal"], vt.inputs[0])
+    nt.links.new(vt.outputs[0], mul.inputs[0])
+    nt.links.new(mul.outputs[0], em.inputs["Color"])
+    nt.links.new(em.outputs[0], out.inputs["Surface"])
+    return m
+
+
+def mat_depth():
+    m = bpy.data.materials.new("z")
+    m.use_nodes = True
+    nt = m.node_tree
+    nt.nodes.clear()
+    cam = nt.nodes.new("ShaderNodeCameraData")
+    mr = nt.nodes.new("ShaderNodeMapRange")
+    mr.inputs["From Min"].default_value = DIST - 1.0
+    mr.inputs["From Max"].default_value = DIST + 1.0
+    mr.clamp = True
+    em = nt.nodes.new("ShaderNodeEmission")
+    out = nt.nodes.new("ShaderNodeOutputMaterial")
+    nt.links.new(cam.outputs["View Z Depth"], mr.inputs["Value"])
+    nt.links.new(mr.outputs["Result"], em.inputs["Color"])
+    nt.links.new(em.outputs[0], out.inputs["Surface"])
+    return m
+
+
+# ---------------------------------------------------------------------------- render
+def setup(scene, res):
+    scene.render.engine = "CYCLES"
+    scene.cycles.device = "CPU"
+    scene.cycles.samples = 1
+    scene.cycles.use_denoising = False
+    scene.cycles.pixel_filter_type = "BOX"
+    scene.cycles.filter_width = 0.01
+    scene.render.film_transparent = True
+    scene.render.resolution_x = scene.render.resolution_y = res
+    scene.render.resolution_percentage = 100
+    scene.view_settings.view_transform = "Raw"
+    scene.view_settings.look = "None"
+
+
+def shoot(scene, path, depth16):
+    s = scene.render.image_settings
+    s.file_format, s.color_mode, s.color_depth = "PNG", ("BW" if depth16 else "RGBA"), ("16" if depth16 else "8")
+    scene.render.filepath = path
+    bpy.ops.render.render(write_still=True)
+
+
+def main():
+    global VOXEL
+    a = args()
+    cfg = json.load(open(a["jobs"], encoding="utf-8"))
+    out, res, ortho = cfg["out"], int(cfg.get("res", 768)), float(cfg.get("ortho", 1.6))
+    VOXEL, g = float(cfg.get("voxel", 0.007)), float(cfg.get("girth", 1.0))
+    grip_cyl(g)
+    os.makedirs(out, exist_ok=True)
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    scene = bpy.context.scene
+    setup(scene, res)
+    mn, mz = mat_normal(), mat_depth()
+    cam = bpy.data.objects.new("cam", bpy.data.cameras.new("cam"))
+    scene.collection.objects.link(cam)
+    scene.camera = cam
+    cam.data.type, cam.data.ortho_scale = "ORTHO", ortho
+    cam.data.clip_start, cam.data.clip_end = 0.1, 40
+    hands = {}
+    cyl = build_cyl()
+    for job in cfg["jobs"]:
+        key = (job["pose"], job["side"])
+        if key not in hands:
+            hands[key] = build_hand(job["pose"], g)
+        M = side_matrix(job["side"])
+        for k, h in hands.items():
+            h.matrix_world = M
+            h.hide_render = k != key
+        cyl.matrix_world = M
+        az, el = math.radians(job["az"]), math.radians(job["el"])
+        d = Vector((math.sin(az) * math.cos(el), -math.cos(az) * math.cos(el), math.sin(el)))
+        target = M @ Vector((0.0, 0.05, 0.42))            # mid-hand
+        cam.rotation_mode = "QUATERNION"
+        cam.rotation_quaternion = (-d).to_track_quat("-Z", "Y")
+        cam.location = target + d * DIST
+        bpy.context.view_layer.update()
+        right = cam.rotation_quaternion @ Vector((1, 0, 0))
+        up = cam.rotation_quaternion @ Vector((0, 1, 0))
+
+        def proj(p_model):
+            P = M @ Vector(p_model)
+            q = P - target
+            return [(q.dot(right) / ortho + 0.5) * res, (0.5 - q.dot(up) / ortho) * res, (P - cam.location).dot(-d)]
+
+        hand = hands[key]
+        base = os.path.join(out, job["name"])
+        cyl.hide_render = True
+        hand.data.materials.clear(); hand.data.materials.append(mn); shoot(scene, base + ".hand_n.png", False)
+        hand.data.materials.clear(); hand.data.materials.append(mz); shoot(scene, base + ".hand_z.png", True)
+        info = {"res": res, "ortho": ortho, "dist": DIST, "z_lo": DIST - 1.0, "z_span": 2.0, "az": job["az"],
+                "el": job["el"], "side": job["side"], "pose": job["pose"],
+                "pts": {"wrist": proj((0, 0, 0)), "axis": proj((0, 0, 1.0)), "stub": proj((0, 0, -0.08)),
+                        "thumb_dir": proj((1.0, 0, 0)), "palm_dir": proj((0, 1.0, 0))}}
+        if job["pose"] == "grip":
+            hand.hide_render = True
+            cyl.hide_render = False
+            c, ax = Vector(CYL["c"]), Vector(CYL["axis"]).normalized()
+            cyl.data.materials.clear(); cyl.data.materials.append(mn); shoot(scene, base + ".cyl_n.png", False)
+            cyl.data.materials.clear(); cyl.data.materials.append(mz); shoot(scene, base + ".cyl_z.png", True)
+            info["pts"]["cyl_a"] = proj(tuple(c - ax * CYL["length"] / 2))
+            info["pts"]["cyl_b"] = proj(tuple(c + ax * CYL["length"] / 2))
+            info["cyl_r"] = CYL["r"]
+            cyl.hide_render = True
+            hand.hide_render = False
+        json.dump(info, open(base + ".json", "w"), indent=1)
+        print(f"[hand] {job['name']}", flush=True)
+
+
+VOXEL = 0.007
+main()
