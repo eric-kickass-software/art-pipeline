@@ -3,7 +3,8 @@
 // before anything is cut into a puppet. Figures are the Race tab's male / female candidates (op character.lineup).
 // The Look select shows the cast in one look (art style, races.json `looks`) and sets the look new fronts are made in.
 // A "hair" badge marks a figure the figure check found hair on (cell `checks`, tooltip = what was found); a front cell's
-// `pair` note says when its approved front has hair and its approved back doesn't.
+// `pair` note says when its approved front has hair and its approved back doesn't. "Clean" on a flagged front queues a
+// bald twin of it (op character.clean_figure), which arrives as a new candidate; cell `twins` {twin: original}.
 import { get, post } from "../api.js";
 // <imports>
 import { $, esc, guard, img, jobs, queue } from "./common.js";
@@ -75,7 +76,9 @@ function cellHtml(r, sex, facing) {
       <button data-luapp ${d} style="flex:1">${on ? "✓ approved" : "Approve"}</button>
       ${on ? "" : `<button data-luarc ${d} title="Archive this candidate (moves to archive/workshop/)">✕</button>`}</div>` : "";
   const more = c.ready === true ? `<button data-lumore ${d} title="Queue more candidates for this cell">＋ more</button>` : "";
-  return `<td><div class="lucell">${stage}${tag}${pair}${nav}<div class="row" style="gap:4px;margin:4px 0 0;justify-content:center">${more}</div></div></td>`;
+  const twin = Object.keys(c.twins || {}).some(t => c.twins[t] === file);   // a bald twin of this figure exists already
+  const clean = chk && chk.flag && facing === "front" ? `<button data-luclean ${d} title="${esc("Queue a bald twin of this figure (a FLUX edit: the hair off, nothing else changed) as a new candidate; this one stays." + (twin ? " It has a twin already." : ""))}">Clean${twin ? " again" : ""}</button>` : "";
+  return `<td><div class="lucell">${stage}${tag}${pair}${nav}<div class="row" style="gap:4px;margin:4px 0 0;justify-content:center">${more}${clean}</div></div></td>`;
 }
 function renderLineup() {
   const a = document.activeElement;
@@ -104,6 +107,10 @@ function renderLineup() {
     const look = facing !== "front" ? "" : LU.look === ALL ? (c.looks[LU.shown[key]] || "") : LU.look;
     await queue([{ kind: "race", race: r.race, sex, facing, n, seed: +$("luSeed").value + c.candidates.length, look,
       label: `${r.race} · ${sex} · ${facing}${look ? " · " + look : ""}` }]); }));
+  document.querySelectorAll("[data-luclean]").forEach(b => b.onclick = guard(async () => {
+    const { r, sex, key } = cell(b);   // the twin shows up as a new candidate when the job is done (the refresh below)
+    await post("character.clean_figure", { build: `${r.race}.${sex}`, file: LU.shown[key] });
+    $("luStatus").textContent = ` queued a bald twin of ${r.race} · ${sex} · front`; LU.busy = true; }));
   document.querySelectorAll("[data-lurace]").forEach(b => b.onclick = () => {
     RC.race = b.dataset.lurace; document.querySelector('.tab[data-t="races"]').click(); });
   document.querySelectorAll("[data-luh]").forEach(inp => inp.onchange = guard(async () => {

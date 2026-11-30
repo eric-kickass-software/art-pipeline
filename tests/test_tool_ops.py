@@ -210,6 +210,9 @@ assert set(ops.call_alias(character_api.LEGACY, "paint/spec", {})) == {"spec"}
 j = jobs.QUEUE.get(ops.call("character.generate_paint", {"build": "human.male", "n": 2})["job"])
 assert j["kind"] == "paint" and j["args"] == {"build": "human.male", "n": 2, "seed": 1} and j["label"] == "human · male · paint"
 refused(lambda: ops.call("character.generate_paint", {"build": "human"}), 400, "<race>.<sex>")
+j = jobs.QUEUE.get(ops.call("character.clean_figure", {"build": "elf.female", "file": "candidates/elf/female/f.png"})["job"])
+assert j["kind"] == "race_clean" and j["args"] == {"build": "elf.female", "file": "candidates/elf/female/f.png", "seed": 1, "tries": 3}
+refused(lambda: ops.call("character.clean_figure", {"build": "elf.unisex", "file": "x.png"}), 400, "male or female")
 
 # jobs: queue (the page's raw form), wait, cancel, refusals
 r = ops.call_alias(jobs_api.LEGACY, "jobs", {"jobs": [{"kind": "tpl_measure", "build": "human.unisex", "label": "t"}]})
