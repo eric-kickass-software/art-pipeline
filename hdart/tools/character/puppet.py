@@ -746,16 +746,20 @@ def two_bone(hip, target, l1, l2, fwd):
 
 
 STANCE = 0.3  # how far the standing foot stays toward its drawn A-pose spot (0 = right under the hip, 1 = as drawn)
+SHOULDER_OUT = 0.3  # the walk sets the shoulders this many joint radii outward (the shared Template's pivots sit inside)
 
 
 def pose(B, view, phase, clip):
-    """For every bone: (rest pivot, new pivot, rotation). Feet drive the legs; arms hang and swing gently."""
+    """For every bone: (rest pivot, new pivot, rotation). Feet drive the legs; arms hang and swing gently.
+    B["shoulder_out"] (default SHOULDER_OUT) is how far the shoulders move outward, in joint radii: 0 for a cut build
+    (template `from.fitted`), whose pivot is measured in the shoulder ball with the round joint's disc centred on it."""
     J, C, jt = B["J"], B["C"], B["joints"]; f = FWD[view]
     L = {k: (np.linalg.norm(C[k]["mid"] - jt[k]["pivot"]), np.linalg.norm(C[k]["end"] - C[k]["mid"])) for k in ("legA", "legB")}
     leg_len = float(np.mean([sum(v) for v in L.values()]))
     bob = 0.035 * leg_len * math.cos(4 * math.pi * phase) if clip == "walk" else 0.015 * leg_len * (1 - math.cos(2 * math.pi * phase)) / 2
     off = np.array([0.0, bob])
     T = {"torso": (J["pelvis"], J["pelvis"] + off, 0.0), "head": (J["neck"], J["neck"] + off, 0.0)}
+    sh_out = float(B.get("shoulder_out", SHOULDER_OUT))
     bones = {}
     for i, k in enumerate(("legA", "legB")):
         hip0, knee0, ank0 = jt[k]["pivot"], C[k]["mid"], C[k]["end"]
@@ -793,7 +797,7 @@ def pose(B, view, phase, clip):
     for k in ("armA", "armB"):
         sh0, el0, wr0 = jt[k]["pivot"], C[k]["mid"], C[k]["end"]
         out_ = 1.0 if sh0[0] > J["pelvis"][0] else -1.0
-        sh = sh0 + off + np.array([out_ * 0.3 * jt[k]["R"], 0.0])   # shoulders set slightly outward
+        sh = sh0 + off + np.array([out_ * sh_out * jt[k]["R"], 0.0])   # shoulders set slightly outward
         l1, l2 = np.linalg.norm(el0 - sh0), np.linalg.norm(wr0 - el0)
         outward = 1.0 if sh0[0] > J["pelvis"][0] else -1.0
         hang = math.atan2(1.0, 0.16 * outward)                       # upper arm down, a little out from the body

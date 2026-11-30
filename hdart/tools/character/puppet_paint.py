@@ -785,13 +785,21 @@ def finish(V, raw):
 
 # ----------------------------------------------------------------------------- candidates
 
+def walk_rig(spec, view):
+    """pt.rig_from_spec plus how far the walk sets the shoulders outward: not at all on a cut build (`from.fitted`: the
+    pivot sits in the middle of the shoulder ball and the round joint's disc is centred on it), else pp.SHOULDER_OUT."""
+    B = pt.rig_from_spec(spec, view)
+    B["shoulder_out"] = 0.0 if (spec.get("from") or {}).get("fitted") else pp.SHOULDER_OUT
+    return B
+
+
 def render_previews(d, spec, frames=8):
     """rest_<view>.png and walk_<view>.gif of a candidate folder, from its saved parts."""
     for v in VIEWS:
         order = spec["views"][v]["order"]
         imgs = {n: np.asarray(Image.open(d / "parts" / v / f"{n}.png").convert("RGBA")) for n in order}
         parts = rig.pivots(spec, v, imgs)
-        B2, pieces = pt.rig_from(pt.rig_from_spec(spec, v), parts); B2["rigid"] = (pieces, order)
+        B2, pieces = pt.rig_from(walk_rig(spec, v), parts); B2["rigid"] = (pieces, order)
         walk = [pp.on_bg(pp.render(B2, v, i / frames)) for i in range(frames)]
         imageops.save(walk[0], d / f"walk_{v}.gif", save_all=True, append_images=walk[1:], duration=120, loop=0)
         strip = Image.new("RGB", (pp.PX * frames, pp.PX))   # the Parts editor's pose scrubber
@@ -1080,7 +1088,7 @@ def walk_pose(spec, frames=8, clip="walk"):
     renders them: rotate by theta about the rest pivot p0, then move p0 to p1). The editor poses its layers with these."""
     k = float(S); out = {}   # the paint is S x the rig
     for v in VIEWS:
-        B = pt.rig_from_spec(spec, v); fr = []
+        B = walk_rig(spec, v); fr = []
         for i in range(frames):
             T, _ = pp.pose(B, v, i / frames, clip)
             fr.append({b: [round(float(p0[0]) * k, 3), round(float(p0[1]) * k, 3), round(float(p1[0]) * k, 3), round(float(p1[1]) * k, 3),
