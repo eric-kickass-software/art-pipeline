@@ -46,6 +46,11 @@ LIMB_WIDS = (0.45, 0.57, 0.7, 0.9, 1.15, 1.45)      # a limb's width against its
 W_STRAY = (0.05, 0.04, 0.02)   # cost of straying: |log length|, |log width / length|, |angle|
 LIMB_STRAY = 0.1                # cost of a limb's length scale straying from 1 (|log|): a silhouette rarely shows where a
                                 # straight limb bends, so without clear gain its joints stay in the template's proportion
+W_ANCHOR = 1.0      # what the torso's anchors missing the figure's cost (mean miss per torso length): the template's own
+                    # armpits, shoulder tops and hip points against the figure's, so its shoulder and hip joints land
+                    # where the figure's are, not where something wide beside the body (hair) draws the overlap
+W_SPINE = 2.0       # the same for the template's spine (at the crotch and the neck) off the figure's spine line, sideways
+JUMP = 0.008        # a torso edge stepping out more than this x the figure's height in one row: something joins it there
 
 
 @dataclass
@@ -141,23 +146,27 @@ def _scores(t0, b, inside, ring, fg, m0, rot, s_len, s_wid):
     return out
 
 
-def _best(t0, b, inside, ring, fg, m0, shifts, rots, lens, wids, ref=1.0):
+def _best(t0, b, inside, ring, fg, m0, shifts, rots, lens, wids, ref=1.0, pen=None):
     """The best placement on a grid: joint shifts (px), angles, lengths, widths (width as a factor of the length).
-    Straying from the reference scale `ref` and from upright costs a little, so featureless art stays put."""
+    Straying from the reference scale `ref` and from upright costs a little, so featureless art stays put. `pen`
+    (m0, rot, s_len, s_wid arrays -> cost array) adds a cost per placement (the torso's anchors)."""
     sh = np.array([complex(dx, dy) for dx in shifts for dy in shifts])
     g = np.stack(np.meshgrid(np.arange(len(sh)), rots, lens, wids, indexing="ij"), -1).reshape(-1, 4)
     m = m0 + sh[g[:, 0].astype(int)]; rot = g[:, 1]; sl = g[:, 2]; sw = g[:, 2] * g[:, 3]
     raw = _scores(t0, b, inside, ring, fg, m, rot, sl, sw)
     v = raw - W_STRAY[0] * np.abs(np.log(sl / ref)) - W_STRAY[1] * np.abs(np.log(g[:, 3])) - W_STRAY[2] * np.abs(rot)
+    if pen is not None:
+        v = v - pen(m, rot, sl, sw)
     i = int(np.argmax(v))
     return Fit(t0, m[i], b, float(rot[i]), float(sl[i]), float(sw[i]), float(raw[i])), float(v[i])
 
 
-def _refine(f, inside, ring, fg, ref=1.0, shift=4):
+def _refine(f, inside, ring, fg, ref=1.0, shift=4, pen=None):
     """A finer grid around a placement."""
     sh = range(-shift, shift + 1, 2) if shift else (0,)
     out, _ = _best(f.t0, f.b, inside, ring, fg, f.m0, sh, f.rot + np.radians(np.arange(-5, 5.1, 1.25)),
-                   f.s_len * np.array([0.96, 1.0, 1.04]), (f.s_wid / f.s_len) * np.array([0.88, 0.94, 1.0, 1.06, 1.12]), ref)
+                   f.s_len * np.array([0.96, 1.0, 1.04]), (f.s_wid / f.s_len) * np.array([0.88, 0.94, 1.0, 1.06, 1.12]), ref,
+                   pen)
     return out
 
 
@@ -203,10 +212,12 @@ def landmarks(fg: np.ndarray) -> dict:
     """The figure's own proportions, read off its silhouette (canvas px): `top` and `ground` (y), `crotch` (x, y: where
     the gap between the legs closes, followed up from the feet), `neck` (x, y: the narrowest row between the head and
     the shoulders, followed down from the crown) and `ankles` ([left, right] in the image: each leg's narrowest row
-    above its foot). One is None when the silhouette doesn't show it (feet together, a head that sits on the shoulders,
-    a leg without a waist at the ankle): the fit then starts from the template's own layout there."""
+    above its foot), and with a crotch the torso's anchors (_torso: `armpits`, `shoulders`, `hips`, `waist`, `spine`).
+    One is None when the silhouette doesn't show it (feet together, a head that sits on the shoulders, a leg without a
+    waist at the ankle, hair over an armpit): the fit then starts from the template's own layout there."""
     ys = np.nonzero(fg.any(1))[0]; top, ground = int(ys[0]), int(ys[-1]) + 1; H = ground - top
-    out = {"top": top, "ground": ground, "crotch": None, "neck": None, "ankles": [None, None]}
+    out = {"top": top, "ground": ground, "crotch": None, "neck": None, "ankles": [None, None],
+           "armpits": [None, None], "shoulders": [None, None], "hips": [None, None], "waist": None, "spine": None}
     gap = None; first = None
     for y in range(ground - 1 - max(2, H // 40), top + H // 4, -1):
         inner = [(a[1], b[0]) for a, b in zip(_runs(fg[y]), _runs(fg[y])[1:])]
@@ -242,7 +253,114 @@ def landmarks(fg: np.ndarray) -> dict:
             n = _valley([r[2] - r[1] for r in leg])
             if n is not None and (y0 - leg[n][0]) < 0.45 * (y0 - cy):
                 out["ankles"][side] = ((leg[n][1] + leg[n][2]) / 2, float(leg[n][0]))
+        out.update(_torso(fg, out, H))
     return out
+
+
+def _torso(fg, lm, H) -> dict:
+    """The torso's anchors (landmarks), from the torso run followed up from the crotch towards the neck. Each side's edge
+    is clean until it first steps out or in (JUMP): out, something joins the torso there. When nothing lies beyond the joined run
+    on that row, it is the arm (an armpit); otherwise it is something else beside the body (hair), and that side has no
+    armpit. `armpits`, `shoulders` (the top of the column above the armpit, None when it runs on into the head), `hips`
+    (the run's ends at the crotch row) and `waist` (the narrowest clean row's ends) are [left, right] points; `spine`
+    is the midpoints of the rows where both edges are still clean (every 4th row), None when that stretch is short."""
+    out = {"armpits": [None, None], "shoulders": [None, None], "hips": [None, None], "waist": None, "spine": None}
+    cx, cy = lm["crotch"]; cy = int(cy) - 1   # the crotch is the gap's last row; the first closed row is above it
+    if not (0 <= cy < fg.shape[0]):
+        return out
+    run = next((r for r in _runs(fg[cy]) if r[0] <= cx < r[1]), None)
+    stop = int(lm["neck"][1]) if lm["neck"] else lm["top"] + H // 6
+    if run is None or stop >= cy:
+        return out
+    tr = _follow(fg, run, range(cy, stop, -1))
+    if len(tr) < 3:
+        return out
+    step = max(4.0, JUMP * H); clean = [len(tr), len(tr)]   # per side: the first row (index into tr) past the clean edge
+    for side in (0, 1):
+        for i in range(1, len(tr)):
+            out_step = (tr[i - 1][1] - tr[i][1]) if side == 0 else (tr[i][2] - tr[i - 1][2])
+            if out_step < -step:   # a step in (the neck above shoulders without arms, a hand's end): no armpit
+                clean[side] = i
+                break
+            if out_step > step:
+                clean[side] = i; y, a, b = tr[i]
+                beyond = [r for r in _runs(fg[y]) if (r[1] <= a if side == 0 else r[0] >= b)]
+                if not beyond:   # the arm joined: the edge just below is the armpit
+                    x = float(tr[i - 1][1] if side == 0 else tr[i - 1][2] - 1)
+                    out["armpits"][side] = (x, float(tr[i - 1][0]))
+                break
+    for side, p in enumerate(out["armpits"]):   # the shoulder's top straight above the armpit
+        if p:
+            x, y = int(p[0]), int(p[1]); col = fg[:y + 1, x][::-1]
+            n = int(np.argmin(col)) if not col.all() else len(col)   # fg rows from the armpit up, until the first gap
+            if y - n + 1 > stop:
+                out["shoulders"][side] = (float(x), float(y - n + 1))
+    y, a, b = tr[0]
+    lo = int(0.04 * H)   # the hip points, unless something beside the pelvis (a hand) widens the crotch row
+    ref = tr[min(lo, len(tr) - 1)]
+    if abs(a - ref[1]) < 0.04 * H:
+        out["hips"][0] = (float(a), float(y))
+    if abs(b - ref[2]) < 0.04 * H:
+        out["hips"][1] = (float(b - 1), float(y))
+    rows = tr[:min(clean)]
+    if len(rows) > 0.05 * H:
+        y, a, b = min(rows, key=lambda r: r[2] - r[1])
+        out["waist"] = [(float(a), float(y)), (float(b - 1), float(y))]
+        out["spine"] = [((r[1] + r[2] - 1) / 2, float(r[0])) for r in rows[::4]]
+    return out
+
+
+def _line(pts):
+    """(x0, k): the line x = x0 + k * y through points (x, y) (least squares)."""
+    p = np.array(pts, float); k, x0 = np.polyfit(p[:, 1], p[:, 0], 1)
+    return float(x0), float(k)
+
+
+def _anchors(tl, lm, t0, b, L, neck_y):
+    """The torso's anchors, the template's (tl: landmarks of its own silhouette) against the figure's (lm), for a torso
+    Fit with joint t0 and bone b. Returns (pen, rot0, x_at, wid): `pen` the cost of a batch of placements (for _best:
+    W_ANCHOR x the mean miss of armpits, shoulder tops (sideways only: they move with the arm) and hip points, W_SPINE x
+    the sideways miss of the template's spine, at its crotch row and its neck height `neck_y`, off the figure's spine
+    line, both per torso length L), `rot0` the turn from the template's spine to the figure's,
+    `x_at(y)` where the template's pelvis goes sideways at height y, `wid` the figure's waist and hip widths against the
+    template's (mean). Whatever either side doesn't show is left out (None when nothing is left: the fit as before)."""
+    # what counts of each anchor's miss (sideways, height): an armpit's height goes up and down with the arm, the neck's
+    # x is often hair's
+    P, Q, X, Y = [], [], [], []
+    for k, wx, wy in (("armpits", 1, 0), ("shoulders", 1, 1), ("hips", 1, 1), ("neck", 0, 1)):
+        pairs = [(tl.get(k), lm.get(k))] if k == "neck" else zip(tl.get(k) or [None, None], lm.get(k) or [None, None])
+        for p, q in pairs:
+            if p and q:
+                P.append(complex(*p)); Q.append(complex(*q)); X.append(wx); Y.append(wy)
+    P, Q, X, Y = np.array(P, complex), np.array(Q, complex), np.array(X, float), np.array(Y, float)
+    rot0, x_at, wid, T = 0.0, None, None, None
+    if tl.get("spine") and lm.get("spine") and len(tl["spine"]) > 2 and len(lm["spine"]) > 2:
+        (xt, kt), (xf, kf) = _line(tl["spine"]), _line(lm["spine"])
+        rot0 = float(np.angle(complex(-kf, -1) / complex(-kt, -1)))
+        T = np.array([complex(xt + kt * y, y) for y in (tl["spine"][0][1], neck_y)])   # the crotch row up to the neck
+        off = t0.real - (xt + kt * t0.imag)
+        x_at = lambda y: xf + kf * y + off
+    ws = [np.ptp([q[0] for q in lm[k]]) / max(1.0, np.ptp([p[0] for p in tl[k]]))
+          for k in ("waist", "hips") if tl.get(k) and lm.get(k) and all(tl[k]) and all(lm[k])]
+    if ws:
+        wid = float(np.clip(np.mean(ws), 0.3, 3.0))
+    if not len(P) and T is None:
+        return None, rot0, x_at, wid
+
+    def on(z, m, rot, sl, sw):
+        l = (z - t0) * np.conj(b)
+        return m[:, None] + (l.real[None] * sl[:, None] + 1j * l.imag[None] * sw[:, None]) * (b * np.exp(1j * rot))[:, None]
+
+    def pen(m, rot, sl, sw):
+        c = np.zeros(len(m))
+        if len(P):
+            d = on(P, m, rot, sl, sw) - Q[None]
+            c += W_ANCHOR * np.hypot(d.real * X[None], d.imag * Y[None]).mean(1) / L
+        if T is not None:
+            a = on(T, m, rot, sl, sw)
+            c += W_SPINE * np.abs(a.real - (xf + kf * a.imag)).mean(1) / L
+        return c
+    return pen, rot0, x_at, wid
 
 
 def fit_view(V: dict, parts: dict, fg: np.ndarray, seed: int = 7) -> dict:
@@ -286,11 +404,16 @@ def fit_view(V: dict, parts: dict, fg: np.ndarray, seed: int = 7) -> dict:
         if far.imag < lm["neck"][1]:   # an ear or the head sticks out further than the hand
             return None, None
         return float(np.clip(abs(far - out["torso"].to_art(piv)) / max(1.0, abs(tip - piv)), 0.3, 3.0)), far
-    # torso: around the pelvis, its own height and width
+    # torso: around the pelvis, its own height and width; turned and placed sideways by the spine, as wide as waist and
+    # hips say, its anchors (armpits, shoulder tops, hip points, spine) held to the figure's
     t = Pt; b = unit(Nt - t)
-    f, _ = _best(t, b, pin["torso"], prg["torso"], fg, m_pelvis, range(-36, 37, 6), np.radians(np.arange(-15, 16, 5)),
-                 s_torso * np.arange(0.7, 1.36, 0.05), np.arange(0.4, 1.61, 0.1), ref=s_torso)
-    out["torso"] = _refine(f, pin["torso"], prg["torso"], fg, ref=s_torso)
+    pen, rot0, x_at, wid = _anchors(landmarks(figure), lm, t, b, s_torso * abs(Ct - Nt), Nt.imag)
+    if x_at is not None:
+        m_pelvis = complex(x_at(m_pelvis.imag), m_pelvis.imag)
+    wids = np.arange(0.4, 1.61, 0.1) if wid is None else wid / s_torso * np.arange(0.6, 1.67, 0.07)
+    f, _ = _best(t, b, pin["torso"], prg["torso"], fg, m_pelvis, range(-36, 37, 6), rot0 + np.radians(np.arange(-15, 16, 5)),
+                 s_torso * np.arange(0.7, 1.36, 0.05), wids, ref=s_torso, pen=pen)
+    out["torso"] = _refine(f, pin["torso"], prg["torso"], fg, ref=s_torso, pen=pen)
     # head: from the neck, one scale (its outline comes from the art anyway)
     t = Nt; m0 = out["torso"].to_art(t)
     if lm["neck"] and lm["crotch"]:

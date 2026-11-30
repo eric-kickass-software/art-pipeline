@@ -15,9 +15,10 @@ os.environ["HD_DATA"] = str(tmp)
 spec = pt.load(); S = rig.S; N = rig.N
 
 
-def figure(view, swing_deg=18, grow=6, ear=True):
+def figure(view, swing_deg=18, grow=6, ear=True, tail=False):
     """A stand-in figure on white, 1024 px: the template's parts in a flat skin tone with a dark outline, the limbs
-    `grow` px thicker, armB swung, an ear sticking out of the head."""
+    `grow` px thicker, armB swung, an ear sticking out of the head; `tail`: a ponytail hanging from the head behind
+    armB's shoulder, beside the torso."""
     V = spec["views"][view]; parts = pt.render(spec, view, S); order = V["order"]
     piv = complex(*(np.array(rig.joint(V, V["limbs"]["armB.upper"]["from"]), float) * S)); rot = np.exp(1j * np.radians(swing_deg))
     yy, xx = np.mgrid[:N, :N]; c = xx + 1j * yy; sil = np.zeros((N, N), bool)
@@ -29,7 +30,11 @@ def figure(view, swing_deg=18, grow=6, ear=True):
     if ear:
         ys, xs = np.nonzero(parts["head"][0][..., 3] > 127); cy = int((ys.min() + ys.max()) / 2)
         sil[cy:cy + 30, xs.max() - 80:xs.max() + 70] = True   # from well inside the head, so it is attached
-    art = np.full((N, N, 3), 255, np.uint8); art[sil] = (120, 170, 90); art[sil & ~imageops.erode_cross(sil, 4)] = (30, 30, 30)
+    if tail:   # beside the torso's armB edge, from the neck down to below the armpit
+        t = np.any([parts[n][0][..., 3] > 127 for n in order], 0); nk = rig.joint(V, "neck") * S
+        x0 = np.nonzero(t[int(nk[1]) + 140])[0]; x0 = x0[x0 > nk[0]]; x0 = x0[np.argmax(np.diff(np.r_[x0, 0]) != 1)]
+        sil |= ((xx - (x0 + 22)) / 34.0) ** 2 + ((yy - (nk[1] + 95)) / 130.0) ** 2 < 1   # x0: the waist's edge
+    art =np.full((N, N, 3), 255, np.uint8); art[sil] = (120, 170, 90); art[sil & ~imageops.erode_cross(sil, 4)] = (30, 30, 30)
     return Image.fromarray(art).resize((1024, 1024), Image.LANCZOS), V
 
 
@@ -44,8 +49,31 @@ lm = pc.landmarks(lmk)
 assert abs(lm["top"] - 31) <= 1 and lm["ground"] == 560 and abs(lm["crotch"][0] - 200) <= 1 and abs(lm["crotch"][1] - 300) <= 2
 assert abs(lm["neck"][0] - 200) <= 2 and 88 <= lm["neck"][1] <= 110
 assert all(a and 515 <= a[1] <= 535 for a in lm["ankles"]) and lm["ankles"][0][0] < 200 < lm["ankles"][1][0]
+assert lm["armpits"] == [None, None] and lm["hips"][0] == (150, 299) and lm["hips"][1] == (249, 299)   # no arms
+assert all(abs(x - 199.5) < 1 for x, _ in lm["spine"]) and lm["waist"][0][0] == 150
+
+# ---- the torso's anchors: arms held out (joined to the torso by the shoulders at y 115), then hair behind one shoulder
+arms = lmk.copy(); arms[115:135, 90:310] = True; arms[115:260, 90:120] = True; arms[115:260, 280:310] = True
+lm = pc.landmarks(arms)
+assert lm["armpits"] == [(150, 135), (249, 135)] and lm["shoulders"] == [(150, 110), (249, 110)], lm
+assert len(lm["spine"]) > 30 and all(abs(x - 199.5) < 1 for x, _ in lm["spine"])
+hair = arms.copy(); hair[50:80, 222:268] = True; hair[50:200, 250:268] = True   # down from the head beside the torso
+lm = pc.landmarks(hair)
+assert lm["armpits"][0] == (150, 135) and lm["armpits"][1] is None and lm["shoulders"][1] is None, lm   # hair, no armpit
+assert lm["hips"][1] == (249, 299) and all(abs(x - 199.5) < 1 for x, _ in lm["spine"]) and lm["spine"][-1][1] >= 200
 lmk[300:560, 190:210] = True                                      # feet together: no crotch, no ankles; the neck still shows
 lm = pc.landmarks(lmk); assert lm["crotch"] is None and lm["ankles"] == [None, None] and lm["neck"]
+assert lm["armpits"] == [None, None] and lm["spine"] is None
+
+# ---- a ponytail behind one shoulder doesn't pull the torso off the body (the elf.female front): the torso, its
+# shoulder and hip joints sit where they sit without it
+fits = {}
+for tail in (False, True):
+    im = figure("front", tail=tail)[0]; _rgb, fg = pc.place(im, pc.figure_box(pt.render(spec, "front", S), spec["views"]["front"]["order"]))
+    f = pc.fit_view(spec["views"]["front"], pt.render(spec, "front", S), fg)["torso"]; Vf = spec["views"]["front"]
+    fits[tail] = {k: f.to_art(complex(*(rig.joint(Vf, k) * S))) for k in ("neck", "pelvis", "armA.pivot", "armB.pivot", "legA.pivot", "legB.pivot")}
+miss = {k: round(abs(fits[True][k] - fits[False][k]), 1) for k in fits[True]}
+assert all(v <= 12 for v in miss.values()), miss
 
 # ---- one view: nothing is lost, every pixel has one owner, hidden ends only under parts drawn later
 img, V0 = figure("front")

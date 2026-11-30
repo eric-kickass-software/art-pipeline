@@ -13,7 +13,8 @@ from hdart.core import config
 from hdart.tools.character import puppet_cut as pc, puppet_template as pt, races, rig, workshop as ws
 
 TILE = 420
-LM_COLOURS = {"neck": (0, 0, 255), "crotch": (255, 0, 0), "ankles": (0, 160, 0)}
+LM_COLOURS = {"neck": (0, 0, 255), "crotch": (255, 0, 0), "ankles": (0, 160, 0), "armpits": (230, 0, 230),
+              "shoulders": (255, 140, 0), "hips": (0, 190, 210), "waist": (120, 0, 200), "spine": (255, 60, 60)}
 
 
 def default_out() -> Path:
@@ -39,7 +40,7 @@ def _point(p):
 def _landmarks(fg) -> dict:
     lm = pc.landmarks(fg); out = {}
     for k, v in lm.items():
-        if k == "ankles":
+        if isinstance(v, list):   # ankles, armpits, shoulders, hips, waist ([left, right]), spine (points)
             out[k] = [_point(q) for q in v]
         elif isinstance(v, (tuple, list, np.ndarray)) and len(v) == 2:
             out[k] = _point(v)
@@ -50,11 +51,22 @@ def _landmarks(fg) -> dict:
 
 def _draw_landmarks(im: Image.Image, lm: dict) -> Image.Image:
     im = im.convert("RGB"); d = ImageDraw.Draw(im)
+    spine = [p for p in lm.get("spine") or [] if p]
+    if len(spine) > 1:
+        d.line([tuple(p) for p in spine], fill=LM_COLOURS["spine"], width=3)
+    w = lm.get("waist") or []
+    if len(w) == 2 and all(w):
+        d.line([tuple(w[0]), tuple(w[1])], fill=LM_COLOURS["waist"], width=3)
     marks = [("neck", lm.get("neck")), ("crotch", lm.get("crotch"))] + [("ankles", a) for a in lm.get("ankles") or []]
     for k, p in marks:
         if p:
             x, y = p; d.line([(x - 40, y), (x + 40, y)], fill=LM_COLOURS[k], width=3)
             d.line([(x, y - 10), (x, y + 10)], fill=LM_COLOURS[k], width=3)
+    for k in ("armpits", "shoulders", "hips"):   # small crosses
+        for p in lm.get(k) or []:
+            if p:
+                x, y = p; d.line([(x - 10, y), (x + 10, y)], fill=LM_COLOURS[k], width=3)
+                d.line([(x, y - 10), (x, y + 10)], fill=LM_COLOURS[k], width=3)
     return im
 
 
@@ -83,7 +95,7 @@ def bench_view(spec: dict, view: str, img: Image.Image, height: float = 1.0, lab
     low = {n: s for n, s in c.scores.items() if s < pc.FLAG}
     tiles = [_tile(Image.fromarray(c.rgb), box, f"{label} {view}: figure"),
              _tile(ov, box, f"cut (low: {', '.join(low) or 'none'})"),
-             _tile(_draw_landmarks(ov, lm), box, "landmarks: neck blue, crotch red, ankles green"),
+             _tile(_draw_landmarks(ov, lm), box, "neck blue, crotch/spine red, ankle green, armpit pink, shoulder orange, hip cyan"),
              _tile(_rebuilt(c), box, f"rebuilt (red = lost {pc.rebuilt_error(c):.3f})")]
     scores = {"scores": c.scores, "low": low, "rebuilt_error": round(pc.rebuilt_error(c), 4), "landmarks": lm,
               "seconds": round(secs, 1),
