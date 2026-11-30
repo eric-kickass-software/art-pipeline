@@ -143,8 +143,23 @@ ppt.approve("human.male", cid)
 fid = pf.face_from_cut("human.male", cid); fcd = pf.out_dir("human", "face") / fid
 fm = json.loads((fcd / "meta.json").read_text())
 assert fid == f"c_{cid}" and fm["from_cut"] and fm["cut"] == cid and fm["on"] == "human.male" and fm["keyed"]["front"] == 0   # no keyed irises
-for f_ in ("layer_front.png", "levels_front.png", "paint_front.png", "prev_male_front.png", "head_male.png", "head_female.png"):
+for f_ in ("layer_front.png", "levels_front.png", "paint_front.png", "prev_male_front.png", "head_male.png"):
     assert (fcd / f_).exists(), f_
+# a face from a cut shows only on the build it came from: no female previews (stale ones go), listed with `only`
+assert not any((fcd / f_).exists() for f_ in ("prev_female_front.png", "prev_female_back.png", "head_female.png"))
+Image.new("RGBA", (8, 8)).save(fcd / "head_female.png"); pf.previews("human", "face", fid)
+assert not (fcd / "head_female.png").exists() and (fcd / "head_male.png").exists()
+assert set(pf.previews("human", "face", fid, save=False)) == {"prev_male_front.png", "prev_male_back.png", "head_male.png"}
+assert pf.fits(fcd, "human.male") and not pf.fits(fcd, "human.female")
+assert pf.fits({"from_paint": True, "on": "human.male"}, "human.female") and pf.fits(fd, "human.male") and pf.fits(fd, "human.female")
+assert (fd / "head_male.png").exists() and (fd / "head_female.png").exists()   # a generated face: both sexes
+sf = {c_["id"]: c_ for c_ in pf.state("human")["kinds"]["face"]}; assert sf[fid]["only"] == "human.male" and sf[f]["only"] is None
+pf.set_member("human", "face", fid)   # adding it to the race's set stays allowed; previews elsewhere skip it
+assert pf.ramp_preview("human.male")["face"] == fid and pf.ramp_preview("human.female")["face"] == f
+import hdart.tools.items.item_workshop as iw   # the Editor's walk: the face is worn on its own build only
+walk = lambda b, fc_: iw.editor_walk("human", b, None, "front", [], face=fc_, frames=1, size=64)["strip"]
+assert walk("human.female", {"id": fid}) == walk("human.female", None) and walk("human.male", {"id": fid}) != walk("human.male", None)
+pf.set_member("human", "face", fid, False)
 assert np.array_equal(np.asarray(Image.open(fcd / "layer_front.png")), ff)   # the removed pixels, as they were
 _, sp_b, parts_b = pf.base("human.male"); assert pf._blank_head("human.male", cid)
 back = np.asarray(pf.compose(sp_b, "front", parts_b["front"], [ff], blank=False))   # how the previews put it back (no re-blank)

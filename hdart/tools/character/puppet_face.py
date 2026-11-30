@@ -510,6 +510,22 @@ def face_from_cut(build, cid):
     return fid
 
 
+def only_on(meta):
+    """The one build a hair / face candidate may show on, else None (any build of its race). A face harvested from a cut
+    (`from_cut`) sits where the face was on its own build's head, so it belongs to that build (meta `on`) only; Paint-route
+    and generated faces fit both sexes."""
+    meta = meta or {}
+    return meta.get("on") if meta.get("from_cut") else None
+
+
+def fits(c, build):
+    """May this hair / face candidate show on `build`? c = its meta dict or its folder. Used by the previews, the Face tab,
+    the Ramps / Editor previews and the Editor's face list; adding it to the race's set stays allowed."""
+    meta = store.read_meta(c) if isinstance(c, (str, Path)) else c
+    o = only_on(meta)
+    return o is None or o == build
+
+
 def _blank_head(build, cid):
     """True when a paint candidate's front head already has its face off (a cut made with `blank`): the previews then
     draw it as it is, since blanking it again would smear ear lines and shading inside the face area."""
@@ -520,9 +536,10 @@ def _blank_head(build, cid):
 def previews(race, kind, fid, ramp=None, save=True):
     """prev_<sex>_<view>.png (rig size, 576 px: the layer on that sex's painted puppet) and head close-ups; hair is coloured with
     `ramp` (a hair ramp name; default the first of the hair group). save=False returns data URLs instead (Face tab's
-    hair colour picker)."""
+    hair colour picker). A face that belongs to one build (`fits`) gets only that sex's files; the other sex's (from an
+    earlier run) are removed."""
     import base64, io
-    d = out_dir(race, kind) / fid; urls = {}
+    d = out_dir(race, kind) / fid; urls = {}; meta = store.read_meta(d)
     colours = hair_ramp(ramp) if kind == "hair" else group_ramp("eyes", ramp)
     def put(im, name):
         if save:
@@ -530,6 +547,11 @@ def previews(race, kind, fid, ramp=None, save=True):
         else:
             b = io.BytesIO(); im.save(b, "PNG"); urls[name] = "data:image/png;base64," + base64.b64encode(b.getvalue()).decode()
     for sex in SEXES:
+        if not fits(meta, f"{race}.{sex}"):
+            if save:
+                for f in (f"prev_{sex}_front.png", f"prev_{sex}_back.png", f"head_{sex}.png"):
+                    (d / f).unlink(missing_ok=True)
+            continue
         try:
             bcid, sp, parts = base(f"{race}.{sex}")
         except ValueError:
@@ -575,7 +597,7 @@ def state(race):
             for c in sorted(store.folders(dd), key=lambda p: p.stat().st_mtime):
                 meta = store.read_meta(c)
                 prog = json.loads((c / "progress.json").read_text(encoding="utf-8")) if (c / "progress.json").exists() else None
-                lst.append({"id": c.name, "dir": ws.rel(c), "meta": meta, "files": sorted(f.name for f in c.glob("*.*")), "progress": prog,
+                lst.append({"id": c.name, "dir": ws.rel(c), "meta": meta, "only": only_on(meta), "files": sorted(f.name for f in c.glob("*.*")), "progress": prog,
                             "stamp": int(max((f.stat().st_mtime for f in c.glob("*.*")), default=0)), "in_set": c.name in sets[kind]})
         out["kinds"][kind] = lst
     return out
@@ -599,13 +621,15 @@ def archive(race, kind, fid):
     return state(race)
 
 
-def _pick(race, kind):
-    """The race's hair / face for previews: the first in its set, else the newest candidate, else None."""
-    st = ws.load_state(); in_set = face_sets(st, race)[kind]
-    d = out_dir(race, kind)
-    if in_set and (d / in_set[0]).exists():
-        return d / in_set[0]
-    cands = sorted((p for p in d.iterdir() if p.is_dir() and not (p / "progress.json").exists()),
+def _pick(race, kind, build=None):
+    """The race's hair / face for previews: the first in its set, else the newest candidate, else None. With `build`,
+    only candidates that may show on it (`fits`)."""
+    st = ws.load_state(); d = out_dir(race, kind)
+    ok = lambda p: build is None or fits(p, build)
+    in_set = [d / c for c in face_sets(st, race)[kind] if (d / c).exists() and ok(d / c)]
+    if in_set:
+        return in_set[0]
+    cands = sorted((p for p in d.iterdir() if p.is_dir() and not (p / "progress.json").exists() and ok(p)),
                    key=lambda p: p.stat().st_mtime) if d.exists() else []
     return cands[-1] if cands else None
 
@@ -620,7 +644,7 @@ def ramp_preview(build):
         cid, sp, parts = base(build)
     except ValueError:
         return {"build": build, "id": None, "approved": False, "facings": {}}
-    hair_d, face_d = _pick(race, "hair"), _pick(race, "face")
+    hair_d, face_d = _pick(race, "hair", build), _pick(race, "face", build)
     url = lambda im: "data:image/png;base64," + base64.b64encode((lambda b: (im.save(b, "PNG"), b.getvalue())[1])(io.BytesIO())).decode()
     enc = lambda lv, m: np.dstack([np.clip(lv, 0, 255).astype(np.uint8), np.zeros(lv.shape + (2,), np.uint8), np.where(m, 255, 0).astype(np.uint8)])
     small = lambda a: np.asarray(Image.fromarray(a).resize((pp.PX, pp.PX), Image.NEAREST))
