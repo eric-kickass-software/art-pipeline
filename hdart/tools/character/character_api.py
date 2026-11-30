@@ -125,7 +125,9 @@ def race(race: str) -> dict:
 @ops.op("character.lineup", read_only=True)
 def lineup() -> dict:
     """The lineup: every race x male / female x front / back figure (candidates newest first, the approved one, each
-    image's figure box) and each race's height, for judging the style across the whole cast."""
+    image's figure box, the figure check on the fronts and approved backs: `checks` {candidate: {flag, note, hair,
+    other}}, flag = hair found; a front cell's `pair` when its approved front has hair and its back doesn't) and each
+    race's height, for judging the style across the whole cast."""
     return _races().lineup()
 
 
