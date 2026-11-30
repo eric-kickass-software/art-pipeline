@@ -411,7 +411,9 @@ def rig_from_spec(spec, view):
     C = {k: {n: a(V["joints"][k][n]) for n in ("mid", "end", "tip")} for k in LIMBS}
     jt["crotch"] = a(V["joints"]["crotch"])
     J = {"neck": a(V["joints"]["neck"]), "pelvis": a(V["joints"]["pelvis"])}
-    return {"J": J, "C": C, "joints": jt, "order": ["legA", "legB", "armA", "torso", "head", "armB"], "soft": {}}
+    out = 0.0 if (spec.get("from") or {}).get("fitted") else pp.SHOULDER_OUT   # a cut build's pivot is the ball's middle
+    return {"J": J, "C": C, "joints": jt, "order": ["legA", "legB", "armA", "torso", "head", "armB"], "soft": {},
+            "shoulder_out": out}
 
 
 # ----------------------------------------------------------------------------- rendering (from the spec only)
