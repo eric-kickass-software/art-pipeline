@@ -118,5 +118,38 @@ try:
     pf.save_spec(bad); raise SystemExit("no error")
 except ValueError:
     pass
+
+# face harvest from a cut (A11.11): a synthetic cut candidate whose blank head + face_front.png (two eyes, a mouth and a
+# tusk sticking out past the head's shape) make the figure's head again
+import hdart.tools.character.rig as rig
+cut0 = ppt.state("human.male")["approved"]; src = ppt.out_dir("human.male") / cut0
+cid = "s1_1800000000"; cd = ppt.out_dir("human.male") / cid; shutil.copytree(src, cd)
+for f_ in cd.glob("prev*.png"):
+    f_.unlink()
+mt = json.loads((cd / "meta.json").read_text()); mt["params"] = {"cut": True, "blank": True}; (cd / "meta.json").write_text(json.dumps(mt))
+assert pf.face_from_cut("human.male", cid) is None   # an older cut: no face_front.png, no face
+sp_c = ppt.template_for(cd); head = np.asarray(Image.open(cd / "parts" / "front" / "head.png").convert("RGBA"))
+fc = sp_c["views"]["front"]["shapes"]["head"]["face"]; S = rig.S
+fig = Image.fromarray(head.copy()); dr = ImageDraw.Draw(fig)
+for e in fc["eyes"]:
+    x, y = e[0] * S, e[1] * S; dr.ellipse([x - 14, y - 10, x + 14, y + 10], fill=(24, 18, 20, 255)); dr.ellipse([x - 6, y - 6, x + 6, y + 6], fill=(90, 140, 60, 255))
+mx, my = fc["mouth"][0] * S, fc["mouth"][1] * S; dr.line([(mx - 20, my), (mx + 20, my)], fill=(60, 30, 30, 255), width=4)
+fig = np.asarray(fig); face = np.abs(fig.astype(int) - head).max(-1) > 0
+ys, xs = np.nonzero(head[..., 3] > 127); row = int(my) + 6; xl = xs[ys == row].min()   # the tusk: left of the jaw at the mouth
+tusk = np.zeros(face.shape, bool); tusk[row - 4:row + 4, xl - 12:xl + 3] = True; tusk &= ~face
+fig = fig.copy(); fig[tusk] = (235, 230, 210, 255); face |= tusk
+ff = np.zeros_like(fig); ff[face] = fig[face]; ff[face, 3] = 255; Image.fromarray(ff).save(cd / "face_front.png")
+ppt.approve("human.male", cid)
+fid = pf.face_from_cut("human.male", cid); fcd = pf.out_dir("human", "face") / fid
+fm = json.loads((fcd / "meta.json").read_text())
+assert fid == f"c_{cid}" and fm["from_cut"] and fm["cut"] == cid and fm["on"] == "human.male" and fm["keyed"]["front"] == 0   # no keyed irises
+for f_ in ("layer_front.png", "levels_front.png", "paint_front.png", "prev_male_front.png", "head_male.png", "head_female.png"):
+    assert (fcd / f_).exists(), f_
+assert np.array_equal(np.asarray(Image.open(fcd / "layer_front.png")), ff)   # the removed pixels, as they were
+_, sp_b, parts_b = pf.base("human.male"); assert pf._blank_head("human.male", cid)
+back = np.asarray(pf.compose(sp_b, "front", parts_b["front"], [ff], blank=False))   # how the previews put it back (no re-blank)
+assert np.array_equal(back[face], fig[face]) and (back[tusk, 3] == 255).all()   # the face as the figure had it, tusk too
+assert any(c_["id"] == fid for c_ in pf.state("human")["kinds"]["face"])
+
 fake.stop(); shutil.rmtree(tmp)
 print("ok")
