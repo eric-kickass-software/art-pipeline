@@ -142,6 +142,7 @@ def raised(c: pc.Cut, spec: dict, deg: float = 70) -> Image.Image:
     import copy, math
     from hdart.tools.character import puppet as pp
     one = copy.deepcopy(spec); one["views"] = {c.view: c.V}; order = c.V["order"]
+    one["from"] = {**(one.get("from") or {}), "fitted": True}   # posed as a cut build (no outward shoulder shift)
     B, pieces = pt.rig_from(pt.rig_from_spec(one, c.view), rig.pivots(one, c.view, pc.flat_parts(c)))
     T, _ = pp.pose(B, c.view, 0.0, "idle"); T = dict(T)
     for k in ("armA", "armB"):
@@ -162,10 +163,62 @@ def _posed_tile(c: pc.Cut, spec: dict, box) -> Image.Image:
     return _tile(im, (0, 0, im.width, im.height), "posed (CPU): walk, arms raised 70 deg")
 
 
-def bench_view(spec: dict, view: str, img: Image.Image, height: float = 1.0, label: str = "", saved: dict | None = None) -> tuple:
-    """(tiles, scores dict) of one view: CPU only. `saved`: Eric's joints for this figure (puppet_cut.saved_joints):
-    the fit is scored against them too (joint_check)."""
-    t = time.time(); c = pc.cut_view(spec, view, img, height); secs = time.time() - t
+def _joint_box(c: pc.Cut, k: str) -> tuple:
+    """(pivot canvas complex, half-size px) of the square shown for root joint k: about its upper bone's length."""
+    p = complex(*(rig.joint(c.V, f"{k}.pivot") * rig.S)); m = complex(*(rig.joint(c.V, f"{k}.mid") * rig.S))
+    return p, int(np.clip(abs(m - p), 60, 110))
+
+
+def joint_tiles(c: pc.Cut, spec: dict, label: str = "", z: int = 220) -> Image.Image:
+    """One row per view of the root joints that matter for ownership, enlarged: every far shoulder (the arm drawn
+    under the torso) and both hips, each the rest overlay with borders, the walk's two widest frames (0, 0.5) and, at a
+    shoulder, the 70 deg arm raise (CPU, flat caps). The before / after material of a cut change (before_after)."""
+    order = c.V["order"]; ti = order.index("torso"); ov = pc.overlay(c, borders=True)
+    frames = [pc.posed(c, spec, 0.0), pc.posed(c, spec, 0.5)]; up = raised(c, spec)
+    ks = [k for k in ("armA", "armB") if order.index(f"{k}.upper") < ti] + ["legA", "legB"]; tiles = []
+    for k in ks:
+        p, h = _joint_box(c, k); S = rig.S
+        ims = [ov.crop((int(p.real - h), int(p.imag - h), int(p.real + h), int(p.imag + h)))]
+        for f in frames + ([up] if k.startswith("arm") else []):
+            ims.append(f.convert("RGB").crop((int(p.real / S - h / S), int(p.imag / S - h / S), int(p.real / S + h / S), int(p.imag / S + h / S))))
+        row = Image.new("RGB", (len(ims) * (z + 4), z + 16), "white"); d = ImageDraw.Draw(row)
+        for i, im in enumerate(ims):
+            row.paste(im.convert("RGB").resize((z, z), Image.NEAREST), (i * (z + 4), 16))
+        d.text((2, 2), f"{k} ({'far shoulder' if k.startswith('arm') else 'hip, ' + ('on top' if order.index(f'{k}.upper') > ti else 'under')}):"
+               " rest | walk 0 | walk 0.5" + (" | raised 70" if k.startswith("arm") else ""), fill="black")
+        tiles.append(row)
+    W = sum(t.width for t in tiles) + 12 * (len(tiles) - 1); out = Image.new("RGB", (W, z + 34), "white"); x = 0
+    for t in tiles:
+        out.paste(t, (x, 18)); x += t.width + 12
+    ImageDraw.Draw(out).text((2, 2), label, fill="black")
+    return out
+
+
+def before_after(before, after, out) -> str:
+    """One sheet from two bench runs (joint_tiles' joints_<name>_<view>.png in both folders): per view, before above
+    after. Returns its path."""
+    before, after = Path(before), Path(after); rows = []
+    for f in sorted(before.glob("joints_*.png")):
+        if (after / f.name).exists():
+            a, b = Image.open(f).convert("RGB"), Image.open(after / f.name).convert("RGB")
+            pair = Image.new("RGB", (max(a.width, b.width) + 60, a.height + b.height + 6), "white")
+            pair.paste(a, (60, 0)); pair.paste(b, (60, a.height + 6)); d = ImageDraw.Draw(pair)
+            d.text((2, a.height // 2), "before", fill="black"); d.text((2, a.height + 6 + b.height // 2), "after", fill=(0, 110, 0))
+            rows.append(pair)
+    if not rows:
+        raise ValueError(f"no joints_*.png in both {before} and {after}")
+    sheet = Image.new("RGB", (max(r.width for r in rows), sum(r.height for r in rows) + 20 * (len(rows) - 1)), (235, 235, 235)); y = 0
+    for r in rows:
+        sheet.paste(r, (0, y)); y += r.height + 20
+    sheet.save(out); return str(out)
+
+
+def bench_view(spec: dict, view: str, img: Image.Image, height: float = 1.0, label: str = "", saved: dict | None = None,
+               cut: pc.Cut | None = None) -> tuple:
+    """(tiles, scores dict, the Cut) of one view: CPU only. `saved`: Eric's joints for this figure (puppet_cut.saved_joints):
+    the fit is scored against them too (joint_check). `cut`: an already made cut of it (the kept proposal, bench's
+    `kept`), else the fit runs."""
+    t = time.time(); c = cut or pc.cut_view(spec, view, img, height); secs = time.time() - t
     lm = _landmarks(c.body if c.body is not None else c.fg); ov = _discs(pc.overlay(c), c.V)   # as the fit saw the figure
     out = c.extras.get("left_out", 0)
     ys, xs = np.nonzero(c.fg); pad = 20
@@ -182,7 +235,7 @@ def bench_view(spec: dict, view: str, img: Image.Image, height: float = 1.0, lab
              _posed_tile(c, spec, box)]
     scores = {"scores": c.scores, "low": low, "rebuilt_error": round(pc.rebuilt_error(c), 4), "joint_miss": jm,
               "landmarks": lm, "rig": rig_check(c, lm),
-              "rig_from": getattr(c.fits["torso"], "how", {}),   # per torso joint: measured, (top) mirrored or fit
+              "rig_from": getattr(c.fits.get("torso"), "how", {}),   # per torso joint: measured, (top) mirrored or fit
               "discs": c.V.get("discs"),   # the round joints (rig px): centre, radius, the part on top and under
               "joints": {k: [round(float(v), 1) for v in rig.joint(c.V, k) * rig.S]
                          for k in ["neck", "pelvis", "crotch"] + [f"{l}.pivot" for l in sorted({n.split(".")[0] for n in c.V["limbs"]})]},
@@ -191,7 +244,7 @@ def bench_view(spec: dict, view: str, img: Image.Image, height: float = 1.0, lab
               "fits": {n: {"s_len": round(f.s_len, 2), "s_wid": round(f.s_wid, 2)} for n, f in c.fits.items()}}
     if saved:
         scores["joint_check"] = {**joint_check(c.V, saved["joints"]), "moved": saved.get("moved", []), "saved": saved.get("saved")}
-    return tiles, scores
+    return tiles, scores, c
 
 
 def _sheet(rows: list) -> Image.Image:
@@ -202,10 +255,12 @@ def _sheet(rows: list) -> Image.Image:
     return sheet
 
 
-def bench(builds=None, out=None, views=("front", "back"), figure=None) -> dict:
+def bench(builds=None, out=None, views=("front", "back"), figure=None, kept: bool = False) -> dict:
     """Bench the cut of `builds` (default: every build with approved front and back figures), or of the image `figure`
-    as a front view. Returns {"out": dir, "sheets": {name: path}, "scores": {name: {view: scores}}}; also written as
-    scores.json."""
+    as a front view. `kept`: cut each build's view on its kept proposal with Eric's saved joints, as cut() would (no
+    fit, nothing written to the data; a view without a kept proposal is skipped). Every view also gets
+    joints_<name>_<view>.png (joint_tiles; before_after puts two runs side by side). Returns {"out": dir, "sheets":
+    {name: path}, "scores": {name: {view: scores}}}; also written as scores.json."""
     out = Path(out) if out else default_out(); out.mkdir(parents=True, exist_ok=True)
     spec = pt.load(); sheets = {}; scores = {}
     if figure:
@@ -221,8 +276,19 @@ def bench(builds=None, out=None, views=("front", "back"), figure=None) -> dict:
         rows = []; scores[name] = {}
         for v in views:
             sv = None if figure else pc.saved_joints(name, v, st)   # Eric's joints for this very figure file
-            tiles, sc = bench_view(spec, v, Image.open(src[v]), height, name, sv)
+            c = None
+            if kept and not figure:
+                p = pc.proposal_for(spec, v, src[v], height)
+                if p is None:
+                    print(f"{name} {v}: no kept proposal, skipped"); continue
+                t = time.time(); c, _ = pc.view_cut(spec, v, src[v], height, sv["joints"] if sv else None, p)
+                print(f"{name} {v}: cut on the kept fit in {time.time() - t:.1f}s", flush=True)
+            tiles, sc, c = bench_view(spec, v, Image.open(src[v]), height, name, sv, c)
             rows.append(tiles); scores[name][v] = sc
+            t = time.time(); joint_tiles(c, spec, f"{name} {v}").save(out / f"joints_{name}_{v}.png")
+            sc["joint_tiles_s"] = round(time.time() - t, 1)
+        if not rows:
+            continue
         sheets[name] = str(out / f"{name}.png"); _sheet(rows).save(sheets[name])
     (out / "scores.json").write_text(json.dumps(scores, indent=1), encoding="utf-8")
     return {"out": str(out), "sheets": sheets, "scores": scores}

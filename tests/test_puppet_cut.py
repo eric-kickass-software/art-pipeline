@@ -15,18 +15,19 @@ os.environ["HD_DATA"] = str(tmp)
 spec = pt.load(); S = rig.S; N = rig.N
 
 
-def figure(view, swing_deg=18, grow=6, ear=True, tail=False, belly=0):
+def figure(view, swing_deg=18, grow=6, ear=True, tail=False, belly=0, contour=False):
     """A stand-in figure on white, 1024 px: the template's parts in a flat skin tone with a dark outline, the limbs
     `grow` px thicker (the torso `belly` px), armB swung, an ear sticking out of the head; `tail`: a ponytail hanging
-    from the head behind armB's shoulder, beside the torso."""
+    from the head behind armB's shoulder, beside the torso; `contour`: the torso's outline drawn where it overlaps the
+    arm drawn under it (the chest's contour over the far arm)."""
     V = spec["views"][view]; parts = pt.render(spec, view, S); order = V["order"]
     piv = complex(*(np.array(rig.joint(V, V["limbs"]["armB.upper"]["from"]), float) * S)); rot = np.exp(1j * np.radians(swing_deg))
-    yy, xx = np.mgrid[:N, :N]; c = xx + 1j * yy; sil = np.zeros((N, N), bool)
+    yy, xx = np.mgrid[:N, :N]; c = xx + 1j * yy; sil = np.zeros((N, N), bool); ms = {}
     for n in order:
         q = (c - piv) / rot + piv if n.startswith("armB") else c
         x = np.clip(np.round(q.real).astype(int), 0, N - 1); y = np.clip(np.round(q.imag).astype(int), 0, N - 1)
         m = (parts[n][0][..., 3] > 127)[y, x]
-        sil |= imageops.grow(m, grow if "." in n else belly if n == "torso" else 0)
+        ms[n] = imageops.grow(m, grow if "." in n else belly if n == "torso" else 0); sil |= ms[n]
     if ear:
         ys, xs = np.nonzero(parts["head"][0][..., 3] > 127); cy = int((ys.min() + ys.max()) / 2)
         sil[cy:cy + 30, xs.max() - 80:xs.max() + 70] = True   # from well inside the head, so it is attached
@@ -35,6 +36,9 @@ def figure(view, swing_deg=18, grow=6, ear=True, tail=False, belly=0):
         x0 = np.nonzero(t[int(nk[1]) + 140])[0]; x0 = x0[x0 > nk[0]]; x0 = x0[np.argmax(np.diff(np.r_[x0, 0]) != 1)]
         sil |= ((xx - (x0 + 22)) / 34.0) ** 2 + ((yy - (nk[1] + 95)) / 130.0) ** 2 < 1   # x0: the waist's edge
     art =np.full((N, N, 3), 255, np.uint8); art[sil] = (120, 170, 90); art[sil & ~imageops.erode_cross(sil, 4)] = (30, 30, 30)
+    if contour:
+        far = [k for k in ("armA", "armB") if order.index(f"{k}.upper") < order.index("torso")][0]
+        t = ms["torso"]; art[t & ~imageops.erode_cross(t, 4) & imageops.grow(ms[f"{far}.upper"], 10) & sil] = (30, 30, 30)   # on to the armpit's outline
     return Image.fromarray(art).resize((1024, 1024), Image.LANCZOS), V
 
 
@@ -155,14 +159,38 @@ for view in ("front", "back"):
             assert not (turned[f"{k}.upper"] & top).any(), (view, k, deg, "the arm swings out over the shoulder top")
 dc = pc.disc_colours(cut)   # the hidden part of a disc under the part on top: the lower part's own colours, no tint
 for k, dk in cut.V["discs"].items():
-    n = dk["under"]
-    if k.startswith("leg"):   # a hip's disc is the torso's; a thigh drawn over it keeps out of it
-        assert dk["over"] == "torso" and (n is None) == (order.index(f"{k}.upper") > order.index("torso"))
-        if n is None:
-            assert not (cut.alpha[f"{k}.upper"] & ((xx - dk["c"][0] * S) ** 2 + (yy - dk["c"][1] * S) ** 2 <= (dk["R"] * S) ** 2)).any()
-            continue
-    hid = cut.alpha[n] & ~cut.own[n] & ((xx - dk["c"][0] * S) ** 2 + (yy - dk["c"][1] * S) ** 2 <= (dk["R"] * S) ** 2)
+    n = dk["under"]; top_ = f"{k}.upper" if order.index(f"{k}.upper") > order.index("torso") else "torso"
+    assert dk["over"] == top_ and {n, top_} == {"torso", f"{k}.upper"}, (k, dk)   # every root joint: the part on top
+    disc = ((xx - dk["c"][0] * S) ** 2 + (yy - dk["c"][1] * S) ** 2 <= (dk["R"] * S) ** 2) & cut.fg
+    if k.startswith("leg") and top_ != "torso":   # (A11.18) a thigh drawn over the torso owns its disc, cloth and all, and
+        p = complex(*dk["c"]) * S; u = complex(*(rig.joint(cut.V, f"{k}.mid") * S)) - p; w = (Zc - p) * np.conj(u)
+        assert cut.own[top_][disc].mean() > 0.97, (k, cut.own[top_][disc].mean())
+        up = (w.real < 0) & (np.abs(Zc - p) < 2.5 * dk["R"] * S)   # its end behind the pivot is the disc's round arc: convex
+        assert not (cut.own[top_] & up & ~disc).any() and (cut.own[top_] | ~(up & disc)).all(), k
+    hid = cut.alpha[n] & ~cut.own[n] & disc
     assert n in dc and (dc[n][0] & hid).sum() == hid.sum() and np.abs(dc[n][1][hid].astype(int) - (120, 170, 90)).max() < 40, k
+
+# ---- (A11.18) the chest's contour over the far arm is the border: the arm keeps what is visibly arm, its ball too,
+# the line is the torso's (on top), and turning the arm +-40 deg still opens no background in its disc
+img_c, Vc = figure("front", contour=True); cc = pc.cut_view(spec, "front", img_c); oc = cc.V["order"]
+assert pc.rebuilt_error(cc) == 0
+far = [k for k in ("armA", "armB") if oc.index(f"{k}.upper") < oc.index("torso")][0]; dk = cc.V["discs"][far]
+p = complex(*dk["c"]) * S; R = dk["R"] * S; disc = (np.abs(Zc - p) <= R) & cc.fg
+assert dk["over"] == "torso" and dk["line"] >= 0.3, dk   # the border's share on a drawn line (the rest: the arc on top)
+line_c = (np.asarray(cc.rgb).astype(int).sum(-1) < 200) & cc.fg & imageops.erode_cross(cc.fg, 8)   # the inner contour
+nb = lambda m: np.roll(m, 1, 0) | np.roll(m, -1, 0) | np.roll(m, 1, 1) | np.roll(m, -1, 1)
+bd = cc.own[f"{far}.upper"] & nb(cc.own["torso"]) & (np.abs(Zc - p) < 2 * R) & imageops.erode_cross(cc.fg, 8)
+# (the stand-in's resized contour has a weak spot where it meets the arm's old outline: a pocket below it goes torso)
+assert bd.sum() > 10 and (bd & imageops.grow(line_c, 2)).sum() >= 0.25 * bd.sum(), (bd.sum(), (bd & imageops.grow(line_c, 2)).sum())
+assert not (cc.own[f"{far}.upper"] & line_c).any(), "the contour is the torso's"
+assert cc.own[f"{far}.upper"][disc].mean() > 0.25, cc.own[f"{far}.upper"][disc].mean()   # its ball (A11.4: none of the disc)
+for deg in (-40, 40):
+    q = (Zc - p) / np.exp(1j * np.radians(deg)) + p
+    x = np.clip(np.round(q.real).astype(int), 0, N - 1); y = np.clip(np.round(q.imag).astype(int), 0, N - 1)
+    turned = [cc.alpha[n][y, x] if n.startswith(far) else cc.alpha[n] for n in oc]
+    assert not (disc & ~np.any(turned, 0)).any(), (far, deg, "a hole in the joint")
+dcc = pc.disc_colours(cc)   # inside the far arm's disc the torso keeps its own lines (its contour over the arm)
+assert "torso" not in dcc or not (dcc["torso"][0] & disc).any()
 
 # ---- the rig follows the figure: the swung arm's bone turned with it, the thicker limbs made the shapes wider
 ang = lambda V, k: np.degrees(np.arctan2(*(np.array(V["joints"][k]["mid"]) - np.array(V["joints"][k]["pivot"]))[::-1]))
@@ -203,6 +231,8 @@ for k in ("armA", "armB", "legA", "legB"):
         z = z[np.abs(z - J2(f"{k}.pivot")) > c2.V["discs"][k]["R"] * S + 2]
         nrm = u * 1j * (1 if ((J2(f"{k}.mid") - J2(f"{k}.pivot")) * np.conj(u * 1j)).real >= 0 else -1)
         ys_, xs_ = np.nonzero(c2.own[f"{k}.upper"]); zl = xs_ + 1j * ys_
+        if c2.V["discs"][k]["over"] == f"{k}.upper":   # (A11.18) a thigh on top owns its disc, above the crease too
+            zl = zl[np.abs(zl - J2(f"{k}.pivot")) > c2.V["discs"][k]["R"] * S + 1]
         assert len(z) > 10 and (((z - J2("crotch")) * np.conj(nrm)).real >= -1.5).all(), k
         assert (((zl - J2("crotch")) * np.conj(nrm)).real >= -1.5).all(), k
 

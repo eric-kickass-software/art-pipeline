@@ -33,6 +33,11 @@ assert set(sc["discs"]) == {"armA", "armB", "legA", "legB"} and all(d["R"] > 4 f
 assert all(abs(sc["discs"][k]["c"][0] * 2 - sc["joints"][f"{k}.pivot"][0]) < 1 for k in sc["discs"])
 from PIL import Image
 assert Image.open(r["sheets"]["elf_female_front"]).width == 5 * cut_bench.TILE
+# the ownership material (A11.18): the far shoulder and both hips enlarged, rest and posed; two runs side by side
+assert (tmp / "out" / "joints_elf_female_front_front.png").exists() and set(sc["discs"]["legB"]) >= {"over", "under"}
+assert "line" in sc["discs"]["armA"] and "line" not in sc["discs"]["legA"], sc["discs"]
+ba = cut_bench.before_after(tmp / "out", tmp / "out", tmp / "ba.png")
+assert Image.open(ba).height > 2 * Image.open(tmp / "out" / "joints_elf_female_front_front.png").height
 
 # the fit against Eric's joints (the joint check): canvas px per joint, the mean and the worst
 from hdart.tools.character import puppet_template as pt
