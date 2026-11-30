@@ -214,10 +214,11 @@ def before_after(before, after, out) -> str:
 
 
 def bench_view(spec: dict, view: str, img: Image.Image, height: float = 1.0, label: str = "", saved: dict | None = None,
-               cut: pc.Cut | None = None) -> tuple:
+               cut: pc.Cut | None = None, proposal: dict | None = None) -> tuple:
     """(tiles, scores dict, the Cut) of one view: CPU only. `saved`: Eric's joints for this figure (puppet_cut.saved_joints):
     the fit is scored against them too (joint_check). `cut`: an already made cut of it (the kept proposal, bench's
-    `kept`), else the fit runs."""
+    `kept`), else the fit runs; `proposal`: the kept fit that cut was made from (its joints as fitted are what
+    joint_check compares, and its fits / rig_from are reported: the cut has its joints moved and no fits)."""
     t = time.time(); c = cut or pc.cut_view(spec, view, img, height); secs = time.time() - t
     lm = _landmarks(c.body if c.body is not None else c.fg); ov = _discs(pc.overlay(c), c.V)   # as the fit saw the figure
     out = c.extras.get("left_out", 0)
@@ -235,15 +236,16 @@ def bench_view(spec: dict, view: str, img: Image.Image, height: float = 1.0, lab
              _posed_tile(c, spec, box)]
     scores = {"scores": c.scores, "low": low, "rebuilt_error": round(pc.rebuilt_error(c), 4), "joint_miss": jm,
               "landmarks": lm, "rig": rig_check(c, lm),
-              "rig_from": getattr(c.fits.get("torso"), "how", {}),   # per torso joint: measured, (top) mirrored or fit
+              "rig_from": proposal.get("how", {}) if proposal else getattr(c.fits.get("torso"), "how", {}),   # per torso joint: measured, (top) mirrored or fit
               "discs": c.V.get("discs"),   # the round joints (rig px): centre, radius, the part on top and under
               "joints": {k: [round(float(v), 1) for v in rig.joint(c.V, k) * rig.S]
                          for k in ["neck", "pelvis", "crotch"] + [f"{l}.pivot" for l in sorted({n.split(".")[0] for n in c.V["limbs"]})]},
               "figure_check": {k: v for k, v in c.extras.items() if k != "blobs"},
               "seconds": round(secs, 1),
-              "fits": {n: {"s_len": round(f.s_len, 2), "s_wid": round(f.s_wid, 2)} for n, f in c.fits.items()}}
-    if saved:
-        scores["joint_check"] = {**joint_check(c.V, saved["joints"]), "moved": saved.get("moved", []), "saved": saved.get("saved")}
+              "fits": ({n: {k: round(v, 2) for k, v in f.items()} for n, f in (proposal.get("fits") or {}).items()} if proposal
+                       else {n: {"s_len": round(f.s_len, 2), "s_wid": round(f.s_wid, 2)} for n, f in c.fits.items()})}
+    if saved:   # the fit as fitted against Eric's: the cut made with his joints is 0 against them
+        scores["joint_check"] = {**joint_check(proposal["V"] if proposal else c.V, saved["joints"]), "moved": saved.get("moved", []), "saved": saved.get("saved")}
     return tiles, scores, c
 
 
@@ -276,14 +278,14 @@ def bench(builds=None, out=None, views=("front", "back"), figure=None, kept: boo
         rows = []; scores[name] = {}
         for v in views:
             sv = None if figure else pc.saved_joints(name, v, st)   # Eric's joints for this very figure file
-            c = None
+            c = p = None
             if kept and not figure:
                 p = pc.proposal_for(spec, v, src[v], height)
                 if p is None:
                     print(f"{name} {v}: no kept proposal, skipped"); continue
                 t = time.time(); c, _ = pc.view_cut(spec, v, src[v], height, sv["joints"] if sv else None, p)
                 print(f"{name} {v}: cut on the kept fit in {time.time() - t:.1f}s", flush=True)
-            tiles, sc, c = bench_view(spec, v, Image.open(src[v]), height, name, sv, c)
+            tiles, sc, c = bench_view(spec, v, Image.open(src[v]), height, name, sv, c, p)
             rows.append(tiles); scores[name][v] = sc
             t = time.time(); joint_tiles(c, spec, f"{name} {v}").save(out / f"joints_{name}_{v}.png")
             sc["joint_tiles_s"] = round(time.time() - t, 1)

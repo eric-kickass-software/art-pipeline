@@ -758,7 +758,38 @@ def labels(order, shapes: dict, fg: np.ndarray, V: dict) -> np.ndarray:
     ok = np.isfinite(cost.min(0)); lab[ys[ok], xs[ok]] = cost.argmin(0)[ok]
     allowed = np.zeros((len(order),) + fg.shape, bool); allowed[:, ys, xs] = np.isfinite(cost)
     lab = _grow(_main_pieces(lab), fg, allowed)   # a stray's pixels go to a neighbour on the right side of the lines
-    return _grow(lab, fg)                         # and whatever none of them may own, to any neighbour
+    return _adopt(_grow(lab, fg), fg)             # whatever none of them may own, to any neighbour; islands, nearest
+
+
+def _adopt(lab, fg):
+    """lab with the figure pixels no growth reaches (an island: a hair strand, a prop, a bridge the trim in place broke)
+    given, each island whole, to the part whose pixels are nearest: a pixel without an owner is lost from the cut."""
+    todo = fg & (lab < 0)
+    if not todo.any() or not (lab >= 0).any():
+        return lab
+    lab = lab.copy(); ys, xs = np.nonzero(todo); y0, x0 = ys.min(), xs.min()
+    ids = _pieces(todo[y0:ys.max() + 1, x0:xs.max() + 1]); oy, ox = np.nonzero(lab >= 0); O = ox + 1j * oy
+    for i in np.unique(ids[ids >= 0]):
+        iy, ix = np.nonzero(ids == i); I = (ix + x0) + 1j * (iy + y0)
+        I_ = I[:: max(1, len(I) // 64)]; dc = np.abs(O - I_.mean())   # only owned pixels that can be the nearest
+        near = np.flatnonzero(dc <= dc.min() + 2 * np.abs(I_ - I_.mean()).max() + 2)
+        j = near[np.abs(O[near][:, None] - I_[None]).min(1).argmin()]
+        lab[iy + y0, ix + x0] = lab[oy[j], ox[j]]
+    return lab
+
+
+def _tidy(lab, fg, V, order):
+    """lab after the round joints: they can split a part again, and cut() writes a part's main piece only, so its
+    stray pieces go to the parts they touch on the right side of the joint lines (then any; islands: the nearest), as
+    labels has it."""
+    S = fg.shape[0] / rig.PX; J = lambda n: complex(*(rig.joint(V, n) * S)); ys, xs = np.nonzero(fg); P = xs + 1j * ys
+    allowed = np.zeros((len(order),) + fg.shape, bool)
+    for i, n in enumerate(order):
+        ok = np.ones(len(P), bool)
+        for p, m in _cuts(V, n, J):
+            ok &= ((P - p) * np.conj(m)).real >= 0
+        allowed[i, ys[ok], xs[ok]] = True
+    return _adopt(_grow(_grow(_main_pieces(lab), fg, allowed), fg), fg)
 
 
 def _grow(lab, fg, allowed=None):
@@ -834,7 +865,7 @@ W_LINE = 60.0             # _arm_border: extra cost of a step onto a drawn line 
                           # have a way round them, so they never cut a part; a contour has none)
 W_ARC = 60.0              # ... of a step onto the disc's rim behind the bone where the drawing has no line
 ARC_COS = 0.2             # ... the rim counts there where cos(angle to the bone) is below this (behind and to the sides)
-BOX_K = 1.15              # a shoulder's working box: pivot +- this x the upper bone's length
+BOX_K = 1.15              # a shoulder's working box: pivot +- this x the upper bone's length, at least the disc + the line + 2
 SEED_T = (0.5, 0.95)      # arm seeds: this stretch of the upper bone (share of pivot -> elbow), then on towards the pivot
 SEED_MIN = 0.05           # ... until the first drawn line (the chest's contour can lie over the pivot) or this,
 SEED_W = 2.5              # ... within this many px of the bone; the forearm seeds the arm too
@@ -864,7 +895,7 @@ def round_joints(V: dict, order, lab: np.ndarray, fg: np.ndarray, rgb: np.ndarra
     the disc on the body's side of the bone (the crotch) go to the torso, within DISC_BEHIND radii. Shoulders:
     _arm_border decides torso against arm; a far arm's disc reaches the silhouette (its ball's outline). Only the limb's
     and the torso's pixels change hands (hair over a shoulder stays the head's). discs: {k: {"c": canvas complex, "R":
-    px, "over", "under": the part continuing under the disc, "u": bone direction, "spine": the body's side, "limb";
+    px, "over", "under": the part continuing under the disc, "u": bone direction, "spine": the body's side;
     a shoulder's "line": the share of its torso / arm border on a drawn line}}."""
     lab = lab.copy(); N = fg.shape[0]; S = N / rig.PX; ti = order.index("torso"); lw, line = _line_of(rgb, fg); discs = {}
     for k in _limbs(V):
@@ -888,7 +919,7 @@ def round_joints(V: dict, order, lab: np.ndarray, fg: np.ndarray, rgb: np.ndarra
             L = lab[y0:y1, x0:x1]        # the thigh body there; turning, it would leave a hole)
             L[(L == i) & (behind | inner) & ~disc & (r < DISC_BEHIND * R)] = ti
             L[((L == i) | (L == ti)) & disc & sub] = top
-        discs[k] = {"c": p, "R": R, "over": order[top], "under": order[low], "u": u, "spine": spine, "limb": f"{k}.upper", **extra}
+        discs[k] = {"c": p, "R": R, "over": order[top], "under": order[low], "u": u, "spine": spine, **extra}
     return lab, discs
 
 
@@ -961,7 +992,7 @@ def _arm_border(lab, order, V, k, p, R, far, rgb, fg, lw, line) -> float:
     near arm (drawn over) keeps its whole disc, the torso continues under it."""
     N = fg.shape[0]; S = N / rig.PX; ti, ui, li = order.index("torso"), order.index(f"{k}.upper"), order.index(f"{k}.lower")
     m = complex(*(rig.joint(V, f"{k}.mid") * S)); bl = max(abs(m - p), 1.0); u = (m - p) / bl
-    box = _box(p, BOX_K * bl, N); x0, y0, x1, y1 = box; sl = np.s_[y0:y1, x0:x1]
+    hb = max(BOX_K * bl, R + lw + 2); box = _box(p, hb, N); x0, y0, x1, y1 = box; sl = np.s_[y0:y1, x0:x1]
     yy, xx = np.mgrid[y0:y1, x0:x1]; P = xx + 1j * yy; L = lab[sl]
     ok = (L == ti) | (L == ui) | (L == li); dk = _line_px(rgb, fg, box, line)
     q = (P - p) * np.conj(u); r = np.abs(P - p); off = np.abs(P - (p + np.clip(q.real / bl, 0, 1) * (m - p)))
@@ -979,7 +1010,7 @@ def _arm_border(lab, order, V, k, p, R, far, rgb, fg, lw, line) -> float:
     # behind and on the outer side only: beside the pivot on the body's side lies the armpit of an arm held out, where
     # the drawing decides (a seed there gave the torso the arm's side of the chest's contour)
     behind = (q.real < ARC_COS * r) & ((q.real < 0) | (q.imag * sp < 0)) & (r > R + 2)
-    seed_t = ok & ~dk & (((L == ti) & (((r >= FAR_SEED * BOX_K * bl) & (off >= OFF_BONE * R)) | spine)) | ((L != li) & behind)) & ~seed_a
+    seed_t = ok & ~dk & (((L == ti) & (((r >= FAR_SEED * hb) & (off >= OFF_BONE * R)) | spine)) | ((L != li) & behind)) & ~seed_a
     ring = (np.abs(r - R) <= 1) & (q.real < ARC_COS * np.maximum(r, 1e-9)) & ~dk
     own = _compete(1.0 + W_LINE * dk + W_ARC * ring, ok, [seed_a, seed_t])
     new = L.copy(); ch = ((L == ti) | (L == ui)) & (own >= 0)
@@ -1106,6 +1137,7 @@ def cut_view(spec: dict, view: str, img: Image.Image, height: float = 1.0, joint
     one = copy.deepcopy(spec); one["views"] = {view: V}
     shapes = render(one, view, S)
     lab, discs = round_joints(V, order, labels(order, shapes, fg, V), fg, rgb)
+    lab = _tidy(lab, fg, V, order)   # one piece per part, as written (cut keeps a part's main piece)
     own, alpha = parts_from(order, shapes, lab)
     alpha = round_alpha(order, lab, fg, alpha, discs)
     V["discs"] = {k: {"c": [round(d["c"].real / S, 1), round(d["c"].imag / S, 1)], "R": round(d["R"] / S, 1),
@@ -1114,7 +1146,8 @@ def cut_view(spec: dict, view: str, img: Image.Image, height: float = 1.0, joint
 
 
 def rebuilt_error(cut: Cut) -> float:
-    """Share of the figure's pixels the parts' visible areas don't give back (0 = the cut loses nothing)."""
+    """Share of the figure's pixels the parts' visible areas don't give back (0 = the cut loses nothing). The parts as
+    written: cut() keeps every own pixel (islands too), and checks the written files the same way (meta rebuilt_error)."""
     got = np.any(list(cut.own.values()), 0)
     return float((cut.fg & ~got).sum() / max(1, cut.fg.sum()))
 
@@ -1368,7 +1401,7 @@ def _height(build: str) -> float:
 
 # ----------------------------------------------------------------------------- the fit's proposal, Eric's joints
 # The cut in two steps with Eric in between: the fit (about 40 s a view) is kept as a proposal per figure file, so the
-# joint check re-cuts without fitting (labels, 2-3 s); the joints he leaves are saved per approved figure file in
+# joint check re-cuts without fitting (a preview about 9 s); the joints he leaves are saved per approved figure file in
 # workshop.json (builds.<build>.cut_joints.<figure file>), and cut() finishes with them.
 
 CUT_MARK = "# " + "-" * 77 + " cut\n"   # the fit's code is this file down to here
@@ -1533,10 +1566,10 @@ def cut(build: str, seed: int = 1, blank: bool = True) -> str:
     CPU, then one FLUX pass paints the hidden ends. With `blank`, the front head's face is taken off first
     (puppet_paint.blank_head), since faces are their own layers (Face tab); figure_<view>.png keeps the approved art."""
     race, sex = build.split(".", 1); src = figures(build)
-    spec = pt.load(); S = rig.S; P = ppt.composed(build)
+    spec = pt.load(); P = ppt.composed(build)
     height = float(races.races_doc()["races"][race].get("height", 1.0))
     cid, d = store.new(ppt.out_dir(build), seed); (d / "parts").mkdir()
-    out_spec = copy.deepcopy(spec); fit = {}; prompts = {}; checks = {}; how_j = {}; notes = {}; st = ws.load_state()
+    out_spec = copy.deepcopy(spec); fit = {}; prompts = {}; checks = {}; how_j = {}; notes = {}; rebuilt = {}; st = ws.load_state()
     out_spec["from"] = {"build": build, "fitted": True, **{v: ws.rel(p) for v, p in src.items()}}
     try:
         for i, view in enumerate(("front", "back")):
@@ -1572,22 +1605,32 @@ def cut(build: str, seed: int = 1, blank: bool = True) -> str:
                     hid = c.alpha[n] & ~c.own[n]; raw[n][hid, :3] = inits[n][hid, :3]
             for n, (m, col) in dc.items():   # inside a round joint's disc: the art's own colours, never FLUX's or a tint
                 raw[n][m, :3] = col[m]
-            clean = {n: ppt.main_piece(ppt.clear_white(raw[n])) for n in order}; zones = ppt.joint_zones(V, clean)
+            clean = {}
+            for n in order:   # only the painted hidden area is cleaned: the figure's own white (a sleeve, eye whites at
+                own = c.own[n]  # a border, where the part's edge touches transparency) neither goes nor carries the flood
+                r = raw[n].copy(); r[own, :3] = 0
+                clean[n] = ppt.main_piece(ppt.clear_white(r)); clean[n][..., :3] = raw[n][..., :3]; clean[n][own] = raw[n][own]
+                clean[n][own, 3] = 255
+            zones = ppt.joint_zones(V, clean); got = np.zeros(c.fg.shape, bool); want = np.any([c.own[n] for n in order], 0)
             (d / "parts" / view).mkdir(exist_ok=True); (d / "template" / view).mkdir(parents=True, exist_ok=True)
             for n in order:
                 o = ppt.outline(clean[n], zones[n])              # an even line around the painted hidden ends only:
-                keep = c.own[n] & (clean[n][..., 3] > 127)       # the figure's own pixels stay as approved
-                o[keep] = clean[n][keep]
+                o[c.own[n]] = clean[n][c.own[n]]                 # the figure's own pixels stay as approved
+                got |= o[..., 3] > 127
                 Image.fromarray(o).save(d / "parts" / view / f"{n}.png")
                 Image.fromarray(parts[n][0]).save(d / "template" / view / f"{n}.png")
+            rebuilt[view] = round(float((want & ~got).sum() / max(1, want.sum())), 4)   # the parts as written
             prompts[view] = {"complete": P[view]["complete"]}
+        # template.json first: with meta.json and no template.json, template_for would hand out the live Template's
+        # joints. Until the end (previews, bands) progress.json stays, so the Race tab lists it as being made / failed
+        (d / "template.json").write_text(json.dumps(out_spec, indent=1), encoding="utf-8")
         store.write_meta(d, "paint", seed=seed, prompts=prompts, inputs={v: ws.rel(p) for v, p in src.items()},
                          params={"cut": True, "height": height, "blank": blank}, build=build, fit=fit,
                          figure_check=checks,   # per view: hair found on the figure and left out of the fit
                          joints=how_j,          # per view: "fitted" (the proposal) or "nudged" (Eric's, joint check)
+                         rebuilt_error=rebuilt,  # per view: share of the figure's own pixels the written parts lose
                          **({"joints_note": notes} if notes else {}),
                          template_edited=spec.get("edited"), template_made=spec.get("made"))
-        (d / "template.json").write_text(json.dumps(out_spec, indent=1), encoding="utf-8")
         store.progress(d, 5, 5, "walk previews + skin bands", seed)
         ppt.render_previews(d, out_spec); ppt.bake_bands(build, cid)
     except Exception as e:

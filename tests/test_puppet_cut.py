@@ -15,11 +15,13 @@ os.environ["HD_DATA"] = str(tmp)
 spec = pt.load(); S = rig.S; N = rig.N
 
 
-def figure(view, swing_deg=18, grow=6, ear=True, tail=False, belly=0, contour=False):
+def figure(view, swing_deg=18, grow=6, ear=True, tail=False, belly=0, contour=False, white=False, blobs=False):
     """A stand-in figure on white, 1024 px: the template's parts in a flat skin tone with a dark outline, the limbs
     `grow` px thicker (the torso `belly` px), armB swung, an ear sticking out of the head; `tail`: a ponytail hanging
     from the head behind armB's shoulder, beside the torso; `contour`: the torso's outline drawn where it overlaps the
-    arm drawn under it (the chest's contour over the far arm)."""
+    arm drawn under it (the chest's contour over the far arm); `white`: a near-white band across the hips (inside the
+    outline, over the torso / thigh borders); `blobs`: two pieces of the figure not joined to it (beside the head, below
+    a hand: a hair strand, a prop)."""
     V = spec["views"][view]; parts = pt.render(spec, view, S); order = V["order"]
     piv = complex(*(np.array(rig.joint(V, V["limbs"]["armB.upper"]["from"]), float) * S)); rot = np.exp(1j * np.radians(swing_deg))
     yy, xx = np.mgrid[:N, :N]; c = xx + 1j * yy; sil = np.zeros((N, N), bool); ms = {}
@@ -35,10 +37,16 @@ def figure(view, swing_deg=18, grow=6, ear=True, tail=False, belly=0, contour=Fa
         t = np.any([parts[n][0][..., 3] > 127 for n in order], 0); nk = rig.joint(V, "neck") * S
         x0 = np.nonzero(t[int(nk[1]) + 140])[0]; x0 = x0[x0 > nk[0]]; x0 = x0[np.argmax(np.diff(np.r_[x0, 0]) != 1)]
         sil |= ((xx - (x0 + 22)) / 34.0) ** 2 + ((yy - (nk[1] + 95)) / 130.0) ** 2 < 1   # x0: the waist's edge
+    if blobs:   # big enough to stay in the figure's mask (place drops specks under 1% of it)
+        b = np.zeros((N, N), bool); ys, xs = np.nonzero(ms["head"]); b[ys.min() + 10:ys.min() + 74, xs.max() + 14:xs.max() + 78] = True
+        ys, xs = np.nonzero(ms["armA.hand"]); b[ys.max() + 14:ys.max() + 78, xs.min() - 30:xs.min() + 34] = True
+        sil |= b & ~imageops.grow(sil, 6)
     art =np.full((N, N, 3), 255, np.uint8); art[sil] = (120, 170, 90); art[sil & ~imageops.erode_cross(sil, 4)] = (30, 30, 30)
     if contour:
         far = [k for k in ("armA", "armB") if order.index(f"{k}.upper") < order.index("torso")][0]
         t = ms["torso"]; art[t & ~imageops.erode_cross(t, 4) & imageops.grow(ms[f"{far}.upper"], 10) & sil] = (30, 30, 30)   # on to the armpit's outline
+    if white:
+        art[(np.abs(yy - (rig.joint(V, "crotch")[1] * S - 20)) < 14) & imageops.erode_cross(sil, 8)] = 246
     return Image.fromarray(art).resize((1024, 1024), Image.LANCZOS), V
 
 
@@ -182,8 +190,27 @@ nb = lambda m: np.roll(m, 1, 0) | np.roll(m, -1, 0) | np.roll(m, 1, 1) | np.roll
 bd = cc.own[f"{far}.upper"] & nb(cc.own["torso"]) & (np.abs(Zc - p) < 2 * R) & imageops.erode_cross(cc.fg, 8)
 # (the stand-in's resized contour has a weak spot where it meets the arm's old outline: a pocket below it goes torso)
 assert bd.sum() > 10 and (bd & imageops.grow(line_c, 2)).sum() >= 0.25 * bd.sum(), (bd.sum(), (bd & imageops.grow(line_c, 2)).sum())
-assert not (cc.own[f"{far}.upper"] & line_c).any(), "the contour is the torso's"
-assert cc.own[f"{far}.upper"][disc].mean() > 0.25, cc.own[f"{far}.upper"][disc].mean()   # its ball (A11.4: none of the disc)
+assert not (cc.own[f"{far}.upper"] & line_c).any(), "the contour is the torso's"   # (the top part's line, not W_LINE's)
+# its ball (A11.4: none of the disc): with W_LINE at 0 the arm keeps about 0.6 of it, with the drawn line about 0.86
+assert cc.own[f"{far}.upper"][disc].mean() > 0.75, cc.own[f"{far}.upper"][disc].mean()
+for n in oc:   # one piece per part after the round joints (cut() writes a part's main piece only)
+    ids = pc._pieces(cc.own[n]); assert len(np.unique(ids[ids >= 0])) == 1, (n, np.unique(ids[ids >= 0], return_counts=True)[1])
+# a near arm whose elbow is dragged up to its shoulder (4 rig px: the joint check allows 3) still owns its disc against
+# the torso: the shoulder's box is at least the disc (it was 1.15 x the bone: the torso kept 40% of the disc)
+pcc = {"V": {k: v for k, v in cc.V.items() if k != "discs"}, "scores": cc.scores, "extras": cc.extras, "body": cc.body}
+near = [k for k in ("armA", "armB") if k != far][0]; pv = np.array(cc.V["joints"][near]["pivot"]); md = np.array(cc.V["joints"][near]["mid"])
+cs = pc.cut_view(spec, "front", img_c, joints={f"{near}.mid": list(pv + 4 * (md - pv) / np.hypot(*(md - pv)))}, proposal=pcc)
+dn = cs.V["discs"][near]; dsk = (np.abs(Zc - complex(*dn["c"]) * S) <= dn["R"] * S) & cs.fg
+assert dn["over"] == f"{near}.upper" and not cs.own["torso"][dsk].any(), cs.own["torso"][dsk].mean()
+assert (cs.own[f"{near}.upper"] | cs.own[f"{near}.lower"])[dsk].all() and pc.rebuilt_error(cs) == 0   # (the elbow is in it)
+
+# ---- pieces of the figure not joined to it (a strand, a prop) are owned, whole, by the nearest part: nothing is lost
+img_b, Vb = figure("front", blobs=True, ear=False)
+cb = pc.cut_view(spec, "front", img_b, proposal={"V": Vb, "scores": {}, "extras": {}, "body": None})
+fi = pc._pieces(cb.fg); assert len(np.unique(fi[fi >= 0])) == 3, "the blobs are in the figure's mask"
+assert pc.rebuilt_error(cb) == 0 and not (cb.fg & (np.any(list(cb.own.values()), 0) == 0)).any()
+for n in ("head", "armA.hand"):   # each blob, whole, to the part beside it
+    ids = pc._pieces(cb.own[n]); assert len(np.unique(ids[ids >= 0])) == 2, n
 for deg in (-40, 40):
     q = (Zc - p) / np.exp(1j * np.radians(deg)) + p
     x = np.clip(np.round(q.real).astype(int), 0, N - 1); y = np.clip(np.round(q.imag).astype(int), 0, N - 1)
@@ -295,7 +322,9 @@ d = ws.candidates_dir() / "human" / "male"; d.mkdir(parents=True)
 with ws.edit_state() as s:
     b = s["builds"].setdefault("human.male", {"race": "human", "sex": "male"})
     for v in ("front", "back"):
-        figure(v)[0].save(d / f"{v}_s1_1.png"); b[v] = {"candidates": [ws.rel(d / f"{v}_s1_1.png")], "approved": ws.rel(d / f"{v}_s1_1.png")}
+        figure(v, white=True)[0].save(d / f"{v}_s1_1.png"); b[v] = {"candidates": [ws.rel(d / f"{v}_s1_1.png")], "approved": ws.rel(d / f"{v}_s1_1.png")}
+cuts = {}; real_vc = pc.view_cut   # the cuts cut() makes, to check the written parts against their own pixels
+pc.view_cut = lambda *a, **kw: (lambda r: (cuts.__setitem__(a[1], r[0]), r)[1])(real_vc(*a, **kw))
 cid = pc.cut("human.male", seed=3)
 cd = ppt.out_dir("human.male") / cid
 assert len(calls) == 3, calls   # the blank face (front) + one hidden-ends pass per view
@@ -313,7 +342,12 @@ for v in ("front", "back"):
         im = np.asarray(Image.open(cd / "parts" / v / f"{n}.png")); assert im.shape == (N, N, 4)
         assert (cd / "template" / v / f"{n}.png").exists() and (cd / "bands" / v / f"{n}.png").exists()
         got |= im[..., 3] > 127
-    assert (fg & ~got).sum() < 0.002 * fg.sum(), (v, int((fg & ~got).sum()))   # the parts put together give the figure back
+    # the parts put together give the figure back, every pixel: its white band too, where a part's edge at a border
+    # touches transparency (clear_white cleans only the painted hidden area); on the front the face's trim is its own
+    face = np.asarray(Image.open(cd / "face_front.png"))[..., 3] > 127 if v == "front" else np.zeros((N, N), bool)
+    own = np.any(list(cuts[v].own.values()), 0); white = own & (cuts[v].rgb.min(-1) > 222)
+    assert white.sum() > 1000 and not (own & ~got).any() and not (fg & ~got & ~face).any(), (v, int((own & ~got).sum()), int((fg & ~got & ~face).sum()))
+assert meta["rebuilt_error"] == {"front": 0, "back": 0}, meta["rebuilt_error"]   # cut()'s own check, on the parts as written
 st = ppt.state("human.male")
 assert [c["id"] for c in st["candidates"]] == [cid] and not st["candidates"][0]["stale"]
 assert ppt.template_for(cd)["views"]["back"]["joints"] == tpl["views"]["back"]["joints"]
@@ -351,6 +385,16 @@ t3 = json.loads((ppt.out_dir("human.male") / cid3 / "template.json").read_text(e
 assert m3["joints"]["back"] == "fitted" and "not the approved figure" in m3["joints_note"]["back"], m3.get("joints_note")
 assert t3["views"]["back"]["joints"]["legB"]["mid"] == kb and not fits_run
 assert pc.clear_joints("human.male") == [] and pc.other_joints("human.male", "back")   # the other file's joints stay
+# a failure after template.json and meta.json are written (previews, bands): progress.json says "failed", so the Race
+# tab doesn't list it as finished; template.json is written before meta.json (a meta without it: the live joints)
+real_rp = ppt.render_previews; ppt.render_previews = lambda *a, **kw: (_ for _ in ()).throw(RuntimeError("previews broke"))
+try:
+    pc.cut("human.male", seed=6); raise SystemExit("no error")
+except RuntimeError:
+    pass
+ppt.render_previews = real_rp
+cf = ppt.state("human.male")["candidates"][-1]
+assert cf["progress"]["stage"] == "failed" and "previews broke" in cf["progress"]["error"] and {"meta.json", "template.json"} <= set(cf["files"])
 pc.fit_view = real_fit
 fake.stop()
 shutil.rmtree(tmp, ignore_errors=True)
