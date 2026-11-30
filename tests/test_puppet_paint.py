@@ -227,5 +227,17 @@ assert dark[side & (ed <= 2)].all(), "the outline is broken"
 assert not dark[side & (ed >= 7) & (ed <= 12)].any(), "a stub inside the outline"
 sk = np.array([215, 165, 135.0]) * shade[..., None]                  # the filled face is skin, shaded as around it
 assert np.abs(new[eyes | mouth | tooth].astype(float) - sk[eyes | mouth | tooth]).sum(-1).mean() < 40
+# the walk sets the shoulders outward only on the shared Template's pivots, not on a cut build (from.fitted)
+import copy
+sp0 = ppt.pt.load(); sp0.pop("from", None); spf = copy.deepcopy(sp0); spf["from"] = {"fitted": True}
+for v in ppt.VIEWS:
+    jt = sp0["views"][v]["joints"]
+    Tp, _ = pp.pose(ppt.walk_rig(sp0, v), v, 0.25, "walk"); Tf, _ = pp.pose(ppt.walk_rig(spf, v), v, 0.25, "walk")
+    Tr, _ = pp.pose(ppt.pt.rig_from_spec(sp0, v), v, 0.25, "walk")   # no key: the old behaviour
+    for k in ("armA", "armB"):
+        p0, p1p, _ = Tp[f"{k}.upper"]; _, p1f, _ = Tf[f"{k}.upper"]
+        assert np.allclose(Tr[f"{k}.upper"][1], p1p)
+        assert abs(abs(p1p[0] - p1f[0]) - pp.SHOULDER_OUT * jt[k]["R"]) < 1e-6 and abs(p1f[0] - p0[0]) < 1e-6, (v, k)
+    assert all(np.allclose(Tp[b][1], Tf[b][1]) for b in Tp if not b.startswith("arm"))
 fake.stop(); shutil.rmtree(tmp)
 print("ok")
