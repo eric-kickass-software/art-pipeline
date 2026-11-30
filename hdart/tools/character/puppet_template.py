@@ -140,7 +140,7 @@ def _torso_points(B):
     return [_r(p) for p in pts], y_w, y_hip
 
 
-def _catmull(pts, n=12):
+def catmull(pts, n=12):
     """Closed Catmull-Rom curve through the landmarks."""
     P = np.asarray(pts, float); out = []
     for i in range(len(P)):
@@ -416,7 +416,7 @@ def rig_from_spec(spec, view):
 
 # ----------------------------------------------------------------------------- rendering (from the spec only)
 
-def _poly_cov(N, s, poly, soft=1.5):
+def poly_cov(N, s, poly, soft=1.5):
     big = Image.new("L", (2 * N, 2 * N), 0)
     ImageDraw.Draw(big).polygon([(x * 2 * s, y * 2 * s) for x, y in poly], fill=255)
     big = big.filter(ImageFilter.GaussianBlur(soft * s))
@@ -448,12 +448,12 @@ def render(spec, view, s=2):
     covs, thick, bones = {}, {}, {}
     for name, L in V["limbs"].items():
         p0, p1 = rig.joint(V, L["from"]), rig.joint(V, L["to"])
-        covs[name] = _poly_cov(N, s, _catmull(limb_world(V, L)), soft=0.6)
+        covs[name] = poly_cov(N, s, catmull(limb_world(V, L)), soft=0.6)
         thick[name] = float(np.mean([abs(q) for _, q in L["points"]])) * s
         bones[name] = (p0, p1)
     for name in ("torso", "head"):
         sh = V["shapes"][name]
-        covs[name] = _poly_cov(N, s, _catmull(sh["points"]) if "points" in sh else sh["poly"])
+        covs[name] = poly_cov(N, s, catmull(sh["points"]) if "points" in sh else sh["poly"])
         thick[name] = math.sqrt(covs[name].sum() / math.pi) * 0.75
     piv = {n: rig.joint(V, L["from"]) for n, L in V["limbs"].items()}
     piv["torso"], piv["head"] = rig.joint(V, "pelvis"), rig.joint(V, "neck")

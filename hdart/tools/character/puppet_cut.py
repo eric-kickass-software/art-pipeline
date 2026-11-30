@@ -1023,9 +1023,9 @@ def flat_shapes(spec: dict, view: str, s: int = rig.S) -> dict:
     V = spec["views"][view]; N = rig.PX * s; out = {}
     for n in V["order"]:
         if n in V["limbs"]:
-            L = V["limbs"][n]; cov = pt._poly_cov(N, s, pt._catmull(pt.limb_world(V, L)), soft=0.6); piv = rig.joint(V, L["from"])
+            L = V["limbs"][n]; cov = pt.poly_cov(N, s, pt.catmull(pt.limb_world(V, L)), soft=0.6); piv = rig.joint(V, L["from"])
         else:
-            sh = V["shapes"][n]; cov = pt._poly_cov(N, s, pt._catmull(sh["points"]) if "points" in sh else sh["poly"])
+            sh = V["shapes"][n]; cov = pt.poly_cov(N, s, pt.catmull(sh["points"]) if "points" in sh else sh["poly"])
             piv = rig.joint(V, "pelvis" if n == "torso" else "neck")
         rgba = np.zeros((N, N, 4), np.uint8); rgba[..., :3] = pt.CLAY; rgba[..., 3] = (cov * 255).astype(np.uint8)
         out[n] = (rgba, None, piv)
