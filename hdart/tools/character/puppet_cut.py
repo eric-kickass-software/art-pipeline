@@ -7,7 +7,8 @@ rest pose are the approved image, pixel for pixel.
   2. fit       the base template's parts laid onto the figure bone by bone: torso and head first, then each limb as a
                chain with one length scale and its own angles and widths (fit_view). Only the silhouette is read. The
                search starts from the figure's own proportions (landmarks: neck, crotch, ankles, hand tips), so a tall
-               figure with a small head is found as well as a chibi one.
+               figure with a small head is found as well as a chibi one. Hair found by figure_check is left out of
+               the silhouette the fit reads (body): it stays in the art, but it can't pull the rig off the body.
   3. template  the build's own template from the fit (build_template): the base template's joints moved to the figure,
                its outlines stretched along and across each bone. Same parts, same draw order, same joint names.
   4. cut       every figure pixel gets one owner: the fitted shapes, grown through the art (labels). A part = its own
@@ -30,12 +31,15 @@ from PIL import Image, ImageDraw
 
 from hdart.core import jobs, store
 from hdart.imaging import imageops
-from hdart.tools.character import mannequin_fit as mf, puppet_paint as ppt, puppet_template as pt, races, rig, workshop as ws
+from hdart.tools.character import (figure_check as fc, mannequin_fit as mf, puppet_paint as ppt, puppet_template as pt,
+                                   races, rig, workshop as ws)
 
 FLAG = 0.8          # a part under this fit score is called out
 RING = 14           # canvas px around a template part, where the template says background, that should be free of art
 N_IN, N_RING = 400, 260   # points sampled per part: inside, ring
 TRIM = 1            # canvas px trimmed off the figure's edge (the outline's fade to white)
+HAIR_GROW = 3       # canvas px the hair found by figure_check is grown by before the fit leaves it out
+HAIR_MOST = 0.75    # the fit keeps at least this share of the figure; a check that takes more off is not believed
 D_HIDDEN = 0.6      # how far FLUX may repaint the hidden areas, which start in the part's own colour (the Paint step's 0.9
                     # starts from clay)
 LIMB_SCALES = np.arange(0.6, 1.56, 0.08)
@@ -82,6 +86,8 @@ class Cut:
     alpha: dict             # {part: bool mask} own + the hidden end
     fits: dict = field(default_factory=dict)
     scores: dict = field(default_factory=dict)
+    body: np.ndarray = None  # the silhouette the rig was fitted to: fg without the figure's hair (figure_check)
+    extras: dict = field(default_factory=dict)   # figure_check's summary of the placed figure (flag, hair px, note)
 
 
 # ----------------------------------------------------------------------------- place
@@ -110,6 +116,21 @@ def place(img: Image.Image, box: tuple, height: float = 1.0) -> tuple:
     a = imageops.erode_cross(np.asarray(mask) > 127, TRIM)
     out = np.asarray(rgb).copy(); out[~a] = 255
     return out, a
+
+
+def body(rgb: np.ndarray, fg: np.ndarray) -> tuple:
+    """(the silhouette the rig is fitted to, figure_check's summary): the placed figure without its hair (a ponytail
+    beside the head reads as body width and pulls the torso over). The hair mask is grown a little, since it can stop
+    short of a strand's tip, and what that leaves cut off from the body goes too. Only the fit reads this; the hair's
+    pixels stay in the figure and the labels still give them an owner."""
+    e = fc.extras(rgb, fg); info = fc.summary(e, int(fg.sum()))
+    if not e["hair_px"]:
+        return fg, info
+    b = fg & ~imageops.grow(e["hair_mask"], HAIR_GROW)
+    b = imageops.components(b, int(b.sum()) // 2 + 1)
+    if b.sum() < fg.sum() * HAIR_MOST:   # more than hair went: don't trust the check, fit the whole figure
+        return fg, {**info, "left_out": 0, "note": info["note"] + " (too much to leave out: fitted with it)"}
+    return b, {**info, "left_out": int((fg & ~b).sum())}
 
 
 # ----------------------------------------------------------------------------- fit
@@ -523,13 +544,14 @@ def cut_view(spec: dict, view: str, img: Image.Image, height: float = 1.0) -> Cu
     V0 = spec["views"][view]; order = V0["order"]; S = rig.S
     base = pt.render(spec, view, S)
     rgb, fg = place(img, figure_box(base, order), height)
-    fits = fit_view(V0, base, fg)
+    fit_fg, extras = body(rgb, fg)
+    fits = fit_view(V0, base, fit_fg)
     V = build_template(V0, fits, S)
     one = copy.deepcopy(spec); one["views"] = {view: V}
     shapes = pt.render(one, view, S)
     lab = labels(order, shapes, fg)
     own, alpha = parts_from(order, shapes, lab)
-    return Cut(view, V, rgb, fg, shapes, own, alpha, fits, {n: round(f.score, 2) for n, f in fits.items()})
+    return Cut(view, V, rgb, fg, shapes, own, alpha, fits, {n: round(f.score, 2) for n, f in fits.items()}, fit_fg, extras)
 
 
 def rebuilt_error(cut: Cut) -> float:
@@ -570,16 +592,6 @@ def overlay(cut: Cut, hidden: bool = True) -> Image.Image:
 
 # ----------------------------------------------------------------------------- the candidate
 
-def figure_tint(rgb: np.ndarray, fg: np.ndarray) -> tuple:
-    """(dark, light) of a figure's colours: the medians of its darkest and lightest quarter, outline left out. The
-    hidden ends start from it."""
-    c = rgb[fg].astype(int); c = c[(c.sum(1) > 150) & (c.min(1) < 215)]
-    if not len(c):
-        return (150, 92, 66), (232, 176, 138)
-    lum = c.sum(1); lo, hi = np.percentile(lum, (25, 75))
-    return tuple(int(x) for x in np.median(c[lum <= lo], 0)), tuple(int(x) for x in np.median(c[lum >= hi], 0))
-
-
 def part_tint(rgb: np.ndarray, own: np.ndarray, hidden: np.ndarray, fallback: tuple) -> tuple:
     """(dark, light) for a part's hidden end: around the colour of its own pixels beside that end (outline left out),
     so a thigh starts as thigh and a green arm as green; `fallback` when there are too few."""
@@ -610,15 +622,16 @@ def cut(build: str, seed: int = 1, blank: bool = True) -> str:
     spec = pt.load(); S = rig.S; P = ppt.composed(build)
     height = float(races.races_doc()["races"][race].get("height", 1.0))
     cid, d = store.new(ppt.out_dir(build), seed); (d / "parts").mkdir()
-    out_spec = copy.deepcopy(spec); fit = {}; prompts = {}
+    out_spec = copy.deepcopy(spec); fit = {}; prompts = {}; checks = {}
     out_spec["from"] = {"build": build, "fitted": True, **{v: ws.rel(p) for v, p in src.items()}}
     try:
         for i, view in enumerate(("front", "back")):
             store.progress(d, 1 + 2 * i, 5, f"fitting the rig to the figure ({view})", seed)
             c = cut_view(spec, view, Image.open(src[view]), height)
             V = c.V; order = V["order"]; out_spec["views"][view] = V; fit[view] = c.scores
+            checks[view] = {k: c.extras[k] for k in ("flag", "hair_px", "other_px", "left_out", "note") if k in c.extras}
             overlay(c).save(d / f"cut_{view}.png"); Image.fromarray(c.rgb).save(d / f"figure_{view}.png")
-            ramp = figure_tint(c.rgb, c.fg); parts, inits = {}, {}
+            ramp = fc.figure_tint(c.rgb, c.fg); parts, inits = {}, {}   # the hidden ends start from the figure's colours
             for n in order:
                 a = np.where(c.alpha[n], 255, 0).astype(np.uint8)
                 sh = c.shapes[n][0].copy(); sh[..., 3] = 255
@@ -653,6 +666,7 @@ def cut(build: str, seed: int = 1, blank: bool = True) -> str:
             prompts[view] = {"complete": P[view]["complete"]}
         store.write_meta(d, "paint", seed=seed, prompts=prompts, inputs={v: ws.rel(p) for v, p in src.items()},
                          params={"cut": True, "height": height, "blank": blank}, build=build, fit=fit,
+                         figure_check=checks,   # per view: hair found on the figure and left out of the fit
                          template_edited=spec.get("edited"), template_made=spec.get("made"))
         (d / "template.json").write_text(json.dumps(out_spec, indent=1), encoding="utf-8")
         store.progress(d, 5, 5, "walk previews + skin bands", seed)

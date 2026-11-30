@@ -64,7 +64,7 @@ function cellHtml(r, sex, facing) {
   LU.shown[key] = file;
   const i = list.indexOf(file), on = file && file === c.approved, d = `data-race="${r.race}" data-sex="${sex}" data-f="${facing}"`;
   const chk = file && (c.checks || {})[file];   // the figure check: hair (or other extras) found before the cut
-  const badge = chk && chk.flag ? `<b class="lubadge" title="${esc("Figure check: " + chk.note + ". The cut would take it as body: archive or regenerate.")}">hair</b>` : "";
+  const badge = chk && chk.flag ? `<b class="lubadge" title="${esc("Figure check: " + chk.note + ". The cut fits the rig without it, but it stays in the art: pick or make a figure without it.")}">hair</b>` : "";
   const stage = `<div class="lustage ${on ? "on" : ""}" style="width:${STAGE.w}px;height:${STAGE.h}px">${file ? figureHtml(r, c, file)
     : `<div class="hint" style="padding:12px">${c.ready === true ? (c.candidates.length ? "none in this look yet" : "no candidates yet") : esc(c.ready)}</div>`}${badge}<i></i></div>`;
   const pair = c.pair ? `<div class="hint lupair">${esc(c.pair)}</div>` : "";

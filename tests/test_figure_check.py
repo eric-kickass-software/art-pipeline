@@ -69,6 +69,14 @@ assert body.sum() > 0.85 * fg.sum() and (fg & ~body).sum() > 5000
 rgb = figure(boot=True); fg = fc.foreground(rgb)
 assert fc.body_mask(rgb, fg)[940, 450] and not fc.body_mask(rgb, fg, kinds=("hair", "other"))[940, 450]
 
+# the cut's use of it (puppet_cut.body): hair is left out of the silhouette the rig is fitted to (never added to), a
+# clean figure is fitted whole
+import hdart.tools.character.puppet_cut as pc
+rgb = figure(pony=True); fg = fc.foreground(rgb); b, info = pc.body(rgb, fg)
+assert info["flag"] and info["left_out"] > 5000 and b[500, 512] and not b[300, 640] and not (b & ~fg).any(), info
+rgb = figure(); fg = fc.foreground(rgb); b, info = pc.body(rgb, fg)
+assert (b == fg).all() and not info["flag"] and info["note"] == "clean", info
+
 # figure_tint: the dark and light medians of the figure's colours
 dk, lt = fc.figure_tint(figure(), fc.foreground(figure()))
 assert sum(dk) < sum(lt) and lt[0] > lt[2]

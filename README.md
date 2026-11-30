@@ -75,8 +75,10 @@ Design, pipeline steps and findings are in the tool's vault note; this is the cl
   spec), *Save & render preview*. Race: per sex, generate the **figure** front, approve one (its backs are queued),
   approve a back; **Lineup** shows every race's figures side by side at each race's Height, with the same approve
   buttons, to settle the style across the cast first; its **Look** select shows the cast in one art style
-  (`specs/races.json` `looks`) and makes new fronts in it. Then **Cut the approved figure into a puppet** (the rig is
-  fitted to the figure; the candidate's "front cut / back cut" links show the joints and cut lines) and approve one
+  (`specs/races.json` `looks`) and makes new fronts in it. A yellow **hair** badge marks a figure the check found hair
+  on (the tooltip says what; a front with hair whose approved back has none says so under its look). Then **Cut the
+  approved figure into a puppet** (the rig is fitted to the figure, with flagged hair left out of the fit; the
+  candidate's "front cut / back cut" links show the joints and cut lines) and approve one
   per build. The unisex mannequin is only the Template's reference art; **Paint** (FLUX paints the Template) is the
   older route. Face: hair and faces as layers, *Add to the set*. Ramps: skin / hair / eye
   ramps per race (Monk presets, sliders), *Add this ramp to the set*. Touch-ups: **Edit** on a candidate opens the

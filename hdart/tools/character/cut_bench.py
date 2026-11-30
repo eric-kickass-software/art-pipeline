@@ -89,15 +89,17 @@ def _tile(im: Image.Image, box, label: str) -> Image.Image:
 def bench_view(spec: dict, view: str, img: Image.Image, height: float = 1.0, label: str = "") -> tuple:
     """(tiles, scores dict) of one view: CPU only."""
     t = time.time(); c = pc.cut_view(spec, view, img, height); secs = time.time() - t
-    lm = _landmarks(c.fg); ov = pc.overlay(c)
+    lm = _landmarks(c.body if c.body is not None else c.fg); ov = pc.overlay(c)   # as the fit saw the figure
+    out = c.extras.get("left_out", 0)
     ys, xs = np.nonzero(c.fg); pad = 20
     box = (max(0, xs.min() - pad), max(0, ys.min() - pad), xs.max() + pad, ys.max() + pad)
     low = {n: s for n, s in c.scores.items() if s < pc.FLAG}
     tiles = [_tile(Image.fromarray(c.rgb), box, f"{label} {view}: figure"),
-             _tile(ov, box, f"cut (low: {', '.join(low) or 'none'})"),
+             _tile(ov, box, f"cut (low: {', '.join(low) or 'none'})" + (f", hair left out of the fit: {out} px" if out else "")),
              _tile(_draw_landmarks(ov, lm), box, "neck blue, crotch/spine red, ankle green, armpit pink, shoulder orange, hip cyan"),
              _tile(_rebuilt(c), box, f"rebuilt (red = lost {pc.rebuilt_error(c):.3f})")]
     scores = {"scores": c.scores, "low": low, "rebuilt_error": round(pc.rebuilt_error(c), 4), "landmarks": lm,
+              "figure_check": {k: v for k, v in c.extras.items() if k != "blobs"},
               "seconds": round(secs, 1),
               "fits": {n: {"s_len": round(f.s_len, 2), "s_wid": round(f.s_wid, 2)} for n, f in c.fits.items()}}
     return tiles, scores
