@@ -168,12 +168,12 @@ HAND_LW = 0.65          # the hand's line width x the arm's: the figures draw th
                         # and in the 64 px walk the arm's full width made the generic hands dark claws)
 TRIM = 2.0             # forearm pixels farther than this past its cut (the figure's line running on into the hand) go
 # the generic hand's settings per pass (run_walk(look=...)): pass 4 as shipped, pass 5a after the side-by-side
-LOOK4 = dict(roll=None, variant=None, lw=HAND_LW, inner=hp.INNER_LW, valley=hp.VALLEY, trim=TRIM, contrast=0.0)
+HAND_LOOK4 = dict(roll=None, variant=None, lw=HAND_LW, inner=hp.INNER_LW, valley=hp.VALLEY, trim=TRIM, contrast=0.0)
 LOOK_KEYS = ("lw", "inner", "valley", "trim", "contrast")       # the generic_hands options of a look
 # pass 5a (sheets in work/review/2026-11-30-a11-hands-pass5): the relaxed hand seen edge-on from the front camera was
 # the main loss (the four fingers stacked behind each other: rolls_<build>.png), then the half-orc's near-equal shadow
 # and lit levels and the inner lines that vanish at puppet size
-LOOK5 = dict(LOOK4, roll={"front_L": 45.0, "front_R": 30.0, "back_R": -60.0, "back_L": 60.0},
+HAND_LOOK5 = dict(HAND_LOOK4, roll={"front_L": 45.0, "front_R": 30.0, "back_R": -60.0, "back_L": 60.0},
              inner=0.5, valley=0.015, contrast=0.12)
 
 
@@ -343,9 +343,10 @@ def ramp_sheet(B, G, out):
 
 
 def run_walk(build, meta, out, look=None):
-    """The walk outputs of a build (own | generic) into `out`. look: the generic hand's settings (LOOK4 = pass 4, the
-    default; LOOK5): roll (relaxed_jobs), variant (None = pick_variant), and generic_hands' lw / inner / valley / trim."""
-    look = dict(LOOK4, **(look or {}))
+    """The walk outputs of a build (own | generic) into `out`. look: the generic hand's settings (HAND_LOOK4 = pass 4,
+    the default; HAND_LOOK5): roll (relaxed_jobs), variant (None = pick_variant), and generic_hands' LOOK_KEYS.
+    (Not LOOK4: that name is the FLUX part's look per build.)"""
+    look = dict(HAND_LOOK4, **(look or {}))
     B = hp.load(build, CIDS.get(build))
     var, vinfo = pick_variant(B, meta)
     want = look.get("variant")

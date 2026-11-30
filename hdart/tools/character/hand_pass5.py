@@ -252,7 +252,7 @@ def main(argv=None):
             G = hw.generic_hands(B, raw)
             compare_sheet(B, raw, G, "compare", out)
         if "fixed" in a.steps:
-            L5 = hw.LOOK5
+            L5 = hw.HAND_LOOK5
             G4 = hw.generic_hands(B, raw)
             G5 = hw.generic_hands(B, hw.relaxed_raw(VARIANT[b], L5["roll"]), **{k: L5[k] for k in hw.LOOK_KEYS})
             compare_sheet(B, raw, G4, "fixed", out, extra=G5)
@@ -263,7 +263,7 @@ def main(argv=None):
                               for arm in ("armA", "armB")} for v in hp.CAMS}
             n["fixed"]["note"] = "(length past the wrist, width across) in paint px; levels = (shadow, lit, highlight)"
         if "walk" in a.steps:
-            _, _, var, wn = hw.run_walk(b, hp.mpfb_meta(), out, look=hw.LOOK5)
+            _, _, var, wn = hw.run_walk(b, hp.mpfb_meta(), out, look=hw.HAND_LOOK5)
             n["walk"] = wn
         if "rolls" in a.steps:
             roll_sheet(B, VARIANT[b], out)
