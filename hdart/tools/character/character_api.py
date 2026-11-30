@@ -25,6 +25,7 @@ character.approve_paint → hair and faces the same way (character.generate_face
 Every function here is an op (hdart/core/ops.py): GET /api/ops lists them, POST /api/op/character.<action> calls one
 (GET for read-only ones). LEGACY maps the page's older /api/ws/<action> routes onto them.
 """
+import re
 from hdart.core import jobs, ops
 # figure_legs registers its job kinds (race_legs, race_legs_joints) on import; the Studio's JOB_MODULES doesn't list it,
 # so it is imported here, where the Studio imports every op module at start
@@ -599,6 +600,28 @@ def image(path: str) -> ops.Blob:
         path: relative to sprites/ai/
     """
     return ops.Blob(_ws().image(path), "image/gif" if path.endswith(".gif") else "image/png", "max-age=3600")
+
+
+@ops.op("character.bend_preview", read_only=True)
+def bend_preview(build: str, candidate: str, view: str = "front", clip: str = "walk") -> ops.Blob:
+    """A puppet walking with stiff limbs (left) and bending limbs (right), as a gif; rendered on the first request and
+    cached (work/cache/bend_preview), never written into the candidate.
+
+    Args:
+        view: front or back
+        clip: walk (the preview's walk) or flex (elbows and knees 0 -> 90 -> 0 degrees)
+    """
+    _sex(build)
+    if view not in ("front", "back") or clip not in ("walk", "flex"):
+        raise ops.OpError("view must be front or back, clip walk or flex")
+    if not re.fullmatch(r"[\w-]+", candidate) or not re.fullmatch(r"[\w-]+\.[\w-]+", build):
+        raise ops.OpError(f"bad build or candidate: {build!r} {candidate!r}")
+    from hdart.tools.character import puppet_bend
+    try:
+        path = puppet_bend.bend_preview(build, candidate, view, clip)
+    except FileNotFoundError as e:
+        raise ops.OpError(str(e), 404)
+    return ops.Blob(path.read_bytes(), "image/gif", "no-store")
 
 
 # ----------------------------------------------------------------------------- export

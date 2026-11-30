@@ -1,0 +1,113 @@
+"""Bending limbs (hdart.tools.character.puppet_bend): on a synthetic limb the weights sum to 1, a hard cut gives each
+bone only its own side, the zero pose draws back the rest image (strip and dense), a bent elbow has no holes and the
+strip stays close to the dense grid; on a puppet made from the fixture template the stiff render is today's walk
+preview pixel for pixel, and the op character.bend_preview returns a gif (cached outside the candidate).
+Run: uv run python tests/test_puppet_bend.py"""
+import fixture_specs  # noqa: F401  (HD_SPECS: a copy of tests/fixtures/specs; before any hdart import)
+import atexit
+import json
+import math
+import os
+import shutil
+import tempfile
+from pathlib import Path
+import numpy as np
+from PIL import Image, ImageDraw
+
+_tmp = Path(tempfile.mkdtemp(prefix="hdart_bend_"))
+os.environ["HD_DATA"] = str(_tmp)
+atexit.register(shutil.rmtree, _tmp, True)
+
+from hdart.core import ops  # noqa: E402
+from hdart.tools.character import rig  # noqa: E402
+from hdart.tools.character import puppet as pp  # noqa: E402
+from hdart.tools.character import puppet_bend as pb  # noqa: E402
+from hdart.tools.character import puppet_paint as ppaint  # noqa: E402
+from hdart.tools.character import puppet_template as pt  # noqa: E402
+from hdart.tools.character import character_api  # noqa: E402,F401  (registers the ops)
+
+PX = rig.PX
+# ----------------------------------------------------------------------------- a synthetic straight arm
+V = {"joints": {"armA": {"pivot": [200, 100], "mid": [200, 200], "end": [200, 290], "R": 20}}}
+yy, xx = np.mgrid[0:PX, 0:PX]
+bar = (np.abs(xx - 200) < 18) & (yy > 90) & (yy < 295)
+img = np.zeros((PX, PX, 4), np.uint8)
+img[bar] = np.stack([xx[bar] % 256, yy[bar] % 256, np.full(bar.sum(), 90), np.full(bar.sum(), 255)], -1)
+ch = pb.chain(V, "armA")
+
+for mesh in ("strip", "dense"):
+    L = pb.Limb(img, ch, mesh, blend=1.0, root=0.3)
+    assert np.allclose(L.W.sum(1), 1), "weights must sum to 1"
+    assert abs(L.radius - 18) <= 1.5, L.radius
+    far = (np.abs(L.V[:, 1] - 155) < 15)
+    assert far.any() and np.allclose(L.W[far, 1], 1), "mid upper arm: only the upper bone"
+    L.set_weights(0.0, 0.0)
+    assert set(np.unique(L.W)) <= {0.0, 1.0}, "blend 0 is a hard cut"
+    L.set_weights(1.0, 0.0)
+    zero = {b: (lambda v: v) for b in pb.BONES}
+    cv = np.zeros_like(img); L.draw(cv, zero)
+    assert (cv == img).all(), f"{mesh}: zero pose must give back the rest image ({int((cv != img).any(-1).sum())} px differ)"
+
+S = pb.Limb(img, ch)
+assert len(S.V) <= 48 and len(S.T) <= 96, (len(S.V), len(S.T))
+
+
+def bent(L, deg):
+    a = math.radians(deg); m = np.array([200., 200.])
+    T = {"torso": (np.array([200., 100.]), np.array([200., 100.]), 0.0),
+         "armA.upper": (np.array([200., 100.]), np.array([200., 100.]), 0.0),
+         "armA.lower": (m, m, a)}
+    cv = np.zeros_like(img); L.draw(cv, pb.transforms(T, "armA"))
+    return cv
+
+
+def holes(alpha):
+    """Transparent pixels not reachable from the canvas border (a hole or a tear inside the limb)."""
+    im = Image.fromarray(np.where(alpha, 255, 0).astype(np.uint8)).copy()
+    ImageDraw.floodfill(im, (0, 0), 128)
+    return int((np.asarray(im) == 0).sum())
+
+
+Dn = pb.Limb(img, ch, "dense")
+for deg in (30, 60, 90, -90):
+    a, b = bent(S, deg), bent(Dn, deg)
+    assert (a[150:185, 190:210, 3] > 0).all(), "upper arm intact"
+    assert holes(a[..., 3] > 0) == 0, f"strip: a hole in the bent limb at {deg} deg"
+    fig = (a[..., 3] > 0) | (b[..., 3] > 0)
+    diff = (a != b).any(-1).sum() / fig.sum(); sil = ((a[..., 3] > 0) != (b[..., 3] > 0)).sum()
+    assert diff < 0.05 and sil < 40, f"strip vs dense at {deg} deg: {diff:.1%} of the pixels differ, {sil} silhouette px"
+
+# ----------------------------------------------------------------------------- a puppet from the fixture template
+spec = pt.load(); build, cid = "human.male", "s1_1"
+d = ppaint.out_dir(build) / cid
+for view in ("front", "back"):
+    (d / "parts" / view).mkdir(parents=True)
+    for n, (rgba, _, _) in pt.render(spec, view, 2).items():
+        Image.fromarray(rgba).save(d / "parts" / view / f"{n}.png")
+(d / "template.json").write_text(json.dumps(spec), encoding="utf-8")
+
+for view in ("front", "back"):
+    sp, imgs, fig = pb.load(d, view)
+    P = pb.Puppet(sp, view, imgs, fig)
+    assert not P.notes, P.notes
+    B2, pieces = pt.rig_from(ppaint.walk_rig(sp, view), rig.pivots(sp, view, imgs)); B2["rigid"] = (pieces, sp["views"][view]["order"])
+    for i in range(pb.FRAMES):   # as puppet_paint.render_previews draws walk_<view>.gif
+        ref = pp.render(B2, view, i / pb.FRAMES)
+        assert (P.render(P.walk(i / pb.FRAMES), bend=False) == ref).all(), f"{view} frame {i}: stiff != today's walk"
+    for T, _ in pb.clip_poses(P, "flex"):
+        for k, L in P.limbs.items():
+            cv = np.zeros((PX, PX, 4), np.uint8); L.draw(cv, pb.transforms(T, k))
+            assert holes(cv[..., 3] > 0) == 0, f"{view} {k}: a hole in the flexed limb"
+
+blob = ops.call("character.bend_preview", {"build": build, "candidate": cid, "view": "back", "clip": "flex"})
+assert isinstance(blob, ops.Blob) and blob.content_type == "image/gif" and blob.data[:6] == b"GIF89a"
+gif = Image.open(pb.cache_dir(build, cid) / next(p.name for p in pb.cache_dir(build, cid).glob("back_flex_*.gif")))
+assert gif.n_frames == pb.FRAMES, gif.n_frames
+assert not list(d.glob("*.gif")), "nothing is written into the candidate"
+again = pb.bend_preview(build, cid, "back", "flex")
+assert again.read_bytes() == blob.data and len(list(pb.cache_dir(build, cid).glob("back_flex_*"))) == 1
+try:
+    ops.call("character.bend_preview", {"build": build, "candidate": "nope"}); raise AssertionError("missing candidate")
+except ops.OpError as e:
+    assert e.status == 404
+print("ok")
