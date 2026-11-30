@@ -132,6 +132,38 @@ for i, n in enumerate(order):
     assert not (cut.alpha[n] & ~cut.own[n] & ~later).any(), f"{n}: a hidden end shows"
 assert all(s >= pc.FLAG for n, s in cut.scores.items() if n in ("torso", "head", "armB.upper", "legA.upper", "legB.upper")), cut.scores
 
+# ---- round joints: each shoulder and hip has a disc about its pivot (recorded in the view, the part on top per the
+# draw order). Turning an arm +-40 deg about its pivot leaves no background inside the disc and puts no arm pixel past
+# the body's silhouette near the shoulder top (above the pivot, on the neck's side): the corner and the gap are gone
+yy, xx = np.mgrid[:N, :N]; Zc = xx + 1j * yy
+for view in ("front", "back"):
+    cv = cut if view == "front" else pc.cut_view(spec, "back", figure("back")[0]); ov_ = cv.V["order"]
+    assert set(cv.V["discs"]) == {"armA", "armB", "legA", "legB"} and pc.rebuilt_error(cv) == 0
+    for k in ("armA", "armB"):
+        dk = cv.V["discs"][k]; p = complex(*dk["c"]) * S; R = dk["R"] * S
+        assert abs(p - complex(*(rig.joint(cv.V, f"{k}.pivot") * S))) < 0.5 and R > 10
+        assert {dk["over"], dk["under"]} == {"torso", f"{k}.upper"} and ov_.index(dk["over"]) > ov_.index(dk["under"])
+        u = complex(*(rig.joint(cv.V, f"{k}.mid") * S)) - p; u /= abs(u); w = (Zc - p) * np.conj(u)
+        sp = 1 if ((complex(*(rig.joint(cv.V, "neck") * S)) - p) * np.conj(u)).imag > 0 else -1
+        disc = (np.abs(Zc - p) <= R) & cv.fg
+        top = (np.abs(Zc - p) < 2 * R) & (w.real < 0) & (w.imag * sp > 0) & ~imageops.grow(cv.fg, 3)
+        for deg in (-40, 40):
+            q = (Zc - p) / np.exp(1j * np.radians(deg)) + p
+            x = np.clip(np.round(q.real).astype(int), 0, N - 1); y = np.clip(np.round(q.imag).astype(int), 0, N - 1)
+            turned = {n: cv.alpha[n][y, x] if n.startswith(k) else cv.alpha[n] for n in ov_}
+            assert not (disc & ~np.any(list(turned.values()), 0)).any(), (view, k, deg, "a hole in the joint")
+            assert not (turned[f"{k}.upper"] & top).any(), (view, k, deg, "the arm swings out over the shoulder top")
+dc = pc.disc_colours(cut)   # the hidden part of a disc under the part on top: the lower part's own colours, no tint
+for k, dk in cut.V["discs"].items():
+    n = dk["under"]
+    if k.startswith("leg"):   # a hip's disc is the torso's; a thigh drawn over it keeps out of it
+        assert dk["over"] == "torso" and (n is None) == (order.index(f"{k}.upper") > order.index("torso"))
+        if n is None:
+            assert not (cut.alpha[f"{k}.upper"] & ((xx - dk["c"][0] * S) ** 2 + (yy - dk["c"][1] * S) ** 2 <= (dk["R"] * S) ** 2)).any()
+            continue
+    hid = cut.alpha[n] & ~cut.own[n] & ((xx - dk["c"][0] * S) ** 2 + (yy - dk["c"][1] * S) ** 2 <= (dk["R"] * S) ** 2)
+    assert n in dc and (dc[n][0] & hid).sum() == hid.sum() and np.abs(dc[n][1][hid].astype(int) - (120, 170, 90)).max() < 40, k
+
 # ---- the rig follows the figure: the swung arm's bone turned with it, the thicker limbs made the shapes wider
 ang = lambda V, k: np.degrees(np.arctan2(*(np.array(V["joints"][k]["mid"]) - np.array(V["joints"][k]["pivot"]))[::-1]))
 assert abs((ang(cut.V, "armB") - ang(V0, "armB")) - 18) < 8, (ang(cut.V, "armB"), ang(V0, "armB"))
@@ -150,7 +182,8 @@ ov = pc.overlay(cut); assert ov.size == (N, N)
 img2, _ = figure("front", grow=14, belly=16); c2 = pc.cut_view(spec, "front", img2)
 assert pc.rebuilt_error(c2) == 0
 jm = pc.joint_miss(c2)
-assert all(v is not None and v <= 2 for j, v in jm.items() if not (j.startswith("arm") and j.endswith(".pivot"))), jm
+assert all(v is not None and v <= 2 for j, v in jm.items() if not j.endswith(".pivot")), jm   # pivots: a disc's rim
+assert all(abs(jm[f"{k}.pivot"] - c2.V["discs"][k]["R"] * S) <= 3 for k in ("legA", "legB")), (jm, c2.V["discs"])
 J2 = lambda n: complex(*(rig.joint(c2.V, n) * S)); unit = lambda z: z / abs(z)
 
 
@@ -165,7 +198,13 @@ for k in ("armA", "armB", "legA", "legB"):
         assert len(z) > 10 and np.abs(((z - q) * np.conj(nrm)).real).max() <= 1.5, (k, j)
     if k.startswith("leg"):
         z = border("torso", f"{k}.upper"); u = unit(J2(f"{k}.pivot") - J2("crotch"))
-        assert len(z) > 10 and np.abs(((z - J2("crotch")) * np.conj(u)).imag).max() <= 1.5, k
+        # outside the hip's disc the border is the crease, or below it where the torso took the crotch's side of the
+        # thigh (round joints: past the disc on the body's side); the thigh never owns above the crease
+        z = z[np.abs(z - J2(f"{k}.pivot")) > c2.V["discs"][k]["R"] * S + 2]
+        nrm = u * 1j * (1 if ((J2(f"{k}.mid") - J2(f"{k}.pivot")) * np.conj(u * 1j)).real >= 0 else -1)
+        ys_, xs_ = np.nonzero(c2.own[f"{k}.upper"]); zl = xs_ + 1j * ys_
+        assert len(z) > 10 and (((z - J2("crotch")) * np.conj(nrm)).real >= -1.5).all(), k
+        assert (((zl - J2("crotch")) * np.conj(nrm)).real >= -1.5).all(), k
 
 # ---- the joint check: a kept proposal is cut again without a fit (the same cut as the fit's), and a moved joint moves
 # the border with it: the knee 14 rig px down, the knee's border on the new knee's line
@@ -187,6 +226,9 @@ z = xs_ + 1j * ys_; z0 = border("legA.upper", "legA.lower")
 assert len(z) > 10 and np.abs(((z - q) * np.conj(nrm)).real).max() <= 1.5, "the border on the moved knee"
 assert abs((z.imag.mean() - z0.imag.mean()) - 28) < 6, (z.imag.mean(), z0.imag.mean())   # 14 rig px = 28 canvas px down
 assert pc.joint_miss(c3)["legA.mid"] <= 2
+s0 = c2.V["joints"]["armB"]["pivot"]; sh_ = [s0[0] - 4, s0[1] + 3]   # a nudged shoulder takes its disc along
+c4 = pc.cut_view(spec, "front", img2, joints={"armB.pivot": sh_}, proposal=prop)
+assert c4.V["discs"]["armB"]["c"] == sh_ and pc.rebuilt_error(c4) == 0, c4.V["discs"]["armB"]
 flat = pc.cut_view(spec, "front", img2, joints={"legA.mid": knee}, proposal=prop, flat=True)   # the preview's quick shapes
 assert all((flat.own[n] == c3.own[n]).all() and (flat.alpha[n] == c3.alpha[n]).all() for n in order)
 for bad in ({"legA.knee": knee}, {"tail": knee}, {"legA.mid": [k0[0], 9999]}, {"legA.mid": c2.V["joints"]["legA"]["pivot"]}):
@@ -258,6 +300,8 @@ assert meta["params"]["height"] == 1.0 and meta["params"]["blank"] is True
 assert meta["joints"] == {"front": "fitted", "back": "fitted"} and "joints_note" not in meta
 src = pc.figures("human.male")
 assert all(pc.proposal_for(spec, v, src[v]) for v in ("front", "back")), "the fit is kept"
+assert all("discs" not in pc.proposal_for(spec, v, src[v])["V"] and set(tpl["views"][v]["discs"]) == {"armA", "armB", "legA", "legB"}
+           for v in ("front", "back")), "the discs are in the candidate's template, made again by every cut"
 fits_run.clear(); pc.fit_view = lambda *a, **kw: (fits_run.append(1), real_fit(*a, **kw))[1]
 kb = tpl["views"]["back"]["joints"]["legB"]["mid"]; knee_b = [kb[0], kb[1] + 10]
 e = pc.save_joints("human.male", "back", {"legB": {"mid": knee_b}})
