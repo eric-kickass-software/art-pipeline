@@ -51,9 +51,13 @@ WEAPON = dict(lit=(168, 170, 176), shadow=(118, 120, 128), hl=(205, 207, 212))
 
 
 # ----------------------------------------------------------------------------- the candidate
-def candidate(build):
-    """The newest cut candidate of a build (its template.json has from.fitted)."""
+def candidate(build, cid=None):
+    """The newest cut candidate of a build (its template.json has from.fitted), or the candidate `cid`."""
     root = config.data_dir() / "sprites" / "ai" / "paint" / build
+    if cid:
+        if not (root / cid / "template.json").exists():
+            raise FileNotFoundError(f"no candidate {cid} for {build}")
+        return root / cid
     for d in sorted((p for p in root.iterdir() if p.is_dir()), key=lambda p: p.stat().st_mtime, reverse=True):
         t = d / "template.json"
         if t.exists() and json.loads(t.read_text(encoding="utf-8")).get("from", {}).get("fitted"):
@@ -61,8 +65,8 @@ def candidate(build):
     raise FileNotFoundError(f"no fitted cut candidate for {build}")
 
 
-def load(build):
-    d = candidate(build)
+def load(build, cid=None):
+    d = candidate(build, cid)
     spec = json.loads((d / "template.json").read_text(encoding="utf-8"))
     parts, figs = {}, {}
     for v in CAMS:
@@ -341,9 +345,11 @@ def _wrist_blend(img, H, fore, gx, gy, along, F, m, cols):
     img[..., :3] = img[..., :3] * (1 - a) + fc[..., :3] * a
 
 
-def toon(B, view, arm, m, R, F, cols=None, details=True, wrist_blend=False):
+def toon(B, view, arm, m, R, F, cols=None, details=True, wrist_blend=False, keep=None):
     """One hand's layers on the paint canvas (RGBA uint8 each): hand (whole), and for a grip: under, weapon, fingers
-    (draw under < weapon < fingers; fingers = the hand minus where it is behind the weapon)."""
+    (draw under < weapon < fingers; fingers = the hand minus where it is behind the weapon).
+    keep (pass 4): a canvas bool mask of where the hand may show (the hand side of the forearm's cut, and under the
+    forearm); the stub is then shaded longer and clipped after shading, so it has no outline across its end."""
     cols = cols or m
     res = R["info"]["res"]
     masks = [R["hand"][0]] + ([R["cyl"][0]] if "cyl" in R else [])
@@ -358,13 +364,19 @@ def toon(B, view, arm, m, R, F, cols=None, details=True, wrist_blend=False):
     # clip the wrist stub a little above the wrist (the forearm is drawn over the hand anyway)
     gx, gy = np.meshgrid(x0 + (np.arange((x1 - x0) * SS) + 0.5) / SS, y0 + (np.arange((y1 - y0) * SS) + 0.5) / SS)
     along = (gx - F["end"][0]) * F["t"][0] + (gy - F["end"][1]) * F["t"][1]
-    H = H & (along > -0.6 * m["wrist"])
+    H = H & (along > -(0.6 if keep is None else 1.2) * m["wrist"])
     D = K = None
     if details and "d" in R:
         D, K = _sample(F, box, [R["d"], R["k"]], res)
     layers = {"hand": _shade(H, NH, ZH, cols, lw_ss, in_ss, D=D, K=K)}
     if wrist_blend:
         _wrist_blend(layers["hand"], H, B["parts"][view].get(f"{arm}.lower"), gx, gy, along, F, m, cols)
+    if keep is not None:
+        kx = np.clip(np.floor(gx).astype(int), 0, keep.shape[1] - 1)
+        ky = np.clip(np.floor(gy).astype(int), 0, keep.shape[0] - 1)
+        cut = ~(keep[ky, kx] & (along > -0.6 * m["wrist"]))
+        layers["hand"][cut, 3] = 0
+        H = H & ~cut
     if "cyl" in R:
         C, NC, ZC = _sample(F, box, list(R["cyl"]), res)
         layers["weapon"] = _shade(C, NC, ZC, dict(WEAPON, line=cols["line"]), lw_ss, in_ss)
