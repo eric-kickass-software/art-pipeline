@@ -11,6 +11,11 @@ drawn at draw time from the whole posed silhouette. Four variants per frame, sid
      lines stay), so the only outer line is the drawn one
   d  like c, plus a thin line where one part's edge lies over another part of a like colour (arm over torso), away from
      the joint the two share
+  e  all baked lines kept (as a), then an INNER stroke of the posed silhouette on top: the pixels within w of the union's
+     edge, in the line colour (alpha kept, so soft edges stay soft). Where a baked outer line is, it coincides with it;
+     where there is none (joint discs, overlaps, line ends) it closes the gap. Same thickness as c's line, no part ids
+  e2 like e, but the stroke only near edge pixels with no dark pixel within w (the baked line is missing there), so thin
+     light shapes that carry their own line (fingers, toes, tusks, ear tips) are not filled solid
 
 Line width and colour are measured from the figure (puppet_paint.line_width on the rest pose), never set by hand.
 Run: python -m hdart.tools.character.outline_proto [out_dir]   (HD_DATA = the data folder; writes only to out_dir)
@@ -26,7 +31,8 @@ from hdart.tools.character import puppet as pp, puppet_paint as ppt, puppet_temp
 
 PX = pp.PX
 VARIANTS = (("a", "today (baked lines)"), ("b", "drawn outer + baked"), ("c", "drawn outer, baked outer off"),
-            ("d", "c + line where like parts overlap"))
+            ("d", "c + line where like parts overlap"), ("e", "baked + inner stroke"),
+            ("e2", "e only where no baked line"))
 RAISE = math.radians(70)   # the arm-raise frame: both arms swung this far out from the idle hang
 LIKE = 120                 # (d) colours closer than this (sum of RGB differences) count as alike
 GAME_H = 200               # the game draws the puppet about 150-250 px tall
@@ -161,8 +167,29 @@ def overlap_lines(lays, T, B, w, colour):
     return canvas
 
 
-def variants(pieces, stripped, order, T, B, w, colour):
-    """{a, b, c, d: RGBA frame} and the seconds each took (posing included)."""
+def dark_level(pieces, order):
+    """The luminance (sum of RGB) under which a pixel counts as line: as measure does, 0.55 x the fill's median."""
+    rest = stack([(n, pieces[n][0]) for n in order]); A = rest[..., 3] > 0
+    return 0.55 * float(np.median(rest[..., :3][imageops.erode_cross(A, 8)], 0).sum())
+
+
+def _grow_oct(M, w):
+    return imageops.grow_cross(M, w) | imageops.grow(M, max(1, int(round(w * 0.7))))   # as outer_line's brush
+
+
+def inner_stroke(frame, w, colour, lvl=None):
+    """(e) the posed silhouette's inner stroke: every pixel of the union within w of its edge, in the line colour, the
+    frame's alpha kept. With lvl (e2): only near edge pixels with no pixel darker than lvl within w."""
+    U = frame[..., 3] > 0; ring = U & _grow_oct(~U, w)
+    if lvl is not None:
+        edge = U & _grow_oct(~U, 1); dark = U & (frame[..., :3].astype(int).sum(-1) < lvl)
+        ring &= _grow_oct(edge & ~_grow_oct(dark, w), w)
+    out = frame.copy(); out[ring, :3] = colour
+    return out
+
+
+def variants(pieces, stripped, order, T, B, w, colour, lvl):
+    """{a, b, c, d, e, e2: RGBA frame} and the seconds each took (posing included)."""
     out, secs = {}, {}
     t = time.perf_counter(); la = layers(pieces, order, T); out["a"] = stack(la); secs["a"] = time.perf_counter() - t
     t = time.perf_counter(); la = layers(pieces, order, T); line = outer_line(la, w, colour)
@@ -171,7 +198,65 @@ def variants(pieces, stripped, order, T, B, w, colour):
     out["c"] = over(outer_line(lc, w, colour), stack(lc)); secs["c"] = time.perf_counter() - t
     t = time.perf_counter(); lc = layers(stripped, order, T)
     out["d"] = over(outer_line(lc, w, colour), overlap_lines(lc, T, B, w, colour)); secs["d"] = time.perf_counter() - t
+    t = time.perf_counter(); out["e"] = inner_stroke(stack(layers(pieces, order, T)), w, colour)
+    secs["e"] = time.perf_counter() - t
+    t = time.perf_counter(); out["e2"] = inner_stroke(stack(layers(pieces, order, T)), w, colour, lvl)
+    secs["e2"] = time.perf_counter() - t
     return out, secs
+
+
+# ----------------------------------------------------------------------------- checks for e
+
+def outer_runs(frame, lvl, rows=None):
+    """Thickness of the outer line: from each side of each scanline (rows and columns, or only the given rows from left
+    and right), the run of dark pixels from the first solid (alpha >= 128) pixel inward. Returns the run lengths."""
+    A = frame[..., 3] >= 128; D = A & (frame[..., :3].astype(int).sum(-1) < lvl); runs = []
+    scans = [(A[r], D[r]) for r in rows] if rows is not None else [(A[r], D[r]) for r in range(PX)] + [(A[:, c], D[:, c]) for c in range(PX)]
+    for a, d in scans:
+        for aa, dd in ((a, d), (a[::-1], d[::-1])):
+            i = np.flatnonzero(aa)
+            if len(i):
+                s = dd[i[0]:]; k = np.flatnonzero(~s); runs.append(int(k[0]) if len(k) else len(s))
+    return np.array(runs)
+
+
+def gaps(frame, T, B, w, lvl):
+    """{joint: edge pixels of the posed silhouette with no dark pixel within w//2} about each joint (1.6 R)."""
+    U = frame[..., 3] > 0; edge = U & _grow_oct(~U, 1); dark = U & (frame[..., :3].astype(int).sum(-1) < lvl)
+    open_ = edge & ~imageops.grow(dark, max(1, w // 2)); out = {}
+    R = float(np.mean([B["joints"][k]["R"] for k in pt.LIMBS]))
+    for name, c in joints_at(T):
+        n = int((open_ & ((pp.xx - c[0]) ** 2 + (pp.yy - c[1]) ** 2 <= (1.6 * R) ** 2)).sum())
+        if n:
+            out[name] = n
+    return out
+
+
+def thickness_strip(fr, T, B, pieces, order, path, fr_r, T_r, C=24, Z=6):
+    """Rows: a straight shin edge, a shoulder, a hand (arm-raise frame, clear of the body), a foot, the top of the head;
+    every variant side by side, enlarged Z x."""
+    R = float(B["joints"]["armA"]["R"]); A = fr["a"][..., 3] > 0
+
+    def centre(bone, TT, top=False):   # the middle (or the top middle) of the posed parts on that bone
+        la = dict(layers(pieces, order, TT))
+        m = np.any([la[n][..., 3] > 0 for n in order if pieces[n][2] == bone], 0); ys, xs = np.nonzero(m)
+        return np.array([xs.mean(), ys.min() + 40.0 if top else ys.mean()])
+    kn, an = T["legA.lower"][1], T["legA.hand"][1]; mid = (kn + an) / 2; y = int(mid[1])
+    xs = np.flatnonzero(A[y]); xs = xs[np.abs(xs - mid[0]) < 3 * R]
+    side = (xs.min() if len(xs) and abs(xs.min() - mid[0]) > abs(xs.max() - mid[0]) else xs.max()) if len(xs) else mid[0]
+    spots = [("shin edge", (side, y), fr), ("shoulder A", T["armA.upper"][1], fr),
+             ("hand A (raise)", centre("armA.hand", T_r), fr_r), ("foot A", centre("legA.hand", T), fr),
+             ("head top", centre("head", T, top=True), fr)]
+    ims = []
+    for name, c, f in spots:
+        C = 48 if name == "head top" else 24
+        x, yy = int(c[0]), int(c[1])
+        tiles = [pp.on_bg(f[k]).crop((x - C, yy - C, x + C, yy + C)).resize((2 * C * Z, 2 * C * Z), Image.NEAREST) for k, _ in VARIANTS]
+        ims.append(labelled(tiles, [f"{name} {k}" for k, _ in VARIANTS]))
+    W = max(i.width for i in ims); sheet = Image.new("RGB", (W, sum(i.height for i in ims)), (30, 30, 30)); y0 = 0
+    for i in ims:
+        sheet.paste(i, (0, y0)); y0 += i.height
+    imageops.save(sheet, path)
 
 
 def over(back, front):
@@ -244,28 +329,44 @@ def bench(build, cid, out: Path, frames=8):
     """Walk gif + joint strip per view of one candidate; returns {view: (line width, colour, mean secs per variant)}."""
     res = {}
     for v, (pieces, order, B) in load(build, cid).items():
-        w, colour = measure(pieces, order)
+        w, colour = measure(pieces, order); lvl = dark_level(pieces, order)
         stripped = {n: (strip_outer(pieces[n][0], w),) + tuple(pieces[n][1:]) for n in order}
         poses = [pp.pose(B, v, i / frames, "walk")[0] for i in range(frames)]
         walk, secs = [], {k: 0.0 for k, _ in VARIANTS}
         for T in poses:
-            fr, s = variants(pieces, stripped, order, T, B, w, colour); walk.append(fr)
+            fr, s = variants(pieces, stripped, order, T, B, w, colour, lvl); walk.append(fr)
             for k in s:
                 secs[k] += s[k] / frames
-        Tr = arm_raise(B, v); raised, _ = variants(pieces, stripped, order, Tr, B, w, colour)
-        A = np.any([f["a"][..., 3] > 0 for f in walk], 0); ys = np.nonzero(A.any(1))[0]; fig_h = ys.max() - ys.min()
+        Tr = arm_raise(B, v); raised, _ = variants(pieces, stripped, order, Tr, B, w, colour, lvl)
         tag = f"{build}_{v}"
+        # outer line thickness: whole silhouette (all frames) and straight shin stretches (middle half knee to ankle)
+        th = {}
+        for k, _ in VARIANTS:
+            allr = np.concatenate([outer_runs(f[k], lvl) for f in walk + [raised]]); shin = []
+            for f, T in zip(walk, poses):
+                for leg in ("legA", "legB"):
+                    y0, y1 = sorted((T[f"{leg}.lower"][1][1], T[f"{leg}.hand"][1][1])); q = (y1 - y0) / 4
+                    shin.append(outer_runs(f[k], lvl, range(int(y0 + q), int(y1 - q))))
+            shin = np.concatenate(shin)
+            th[k] = (float(np.median(shin)), round(float((shin == 0).mean()) * 100), float(np.median(allr)),
+                     round(float((allr == 0).mean()) * 100))
+        print(tag, "thickness (shin median, shin % no line, silhouette median, silhouette % no line):", th, flush=True)
+        for i, (f, T) in enumerate(zip(walk + [raised], poses + [Tr])):
+            ga, ge = gaps(f["a"], T, B, w, lvl), gaps(f["e2"], T, B, w, lvl)
+            print(tag, "frame", "raise" if i == frames else i, "open edge px a:", ga, "e2:", ge, flush=True)
+        A = np.any([f["a"][..., 3] > 0 for f in walk], 0); ys = np.nonzero(A.any(1))[0]; fig_h = ys.max() - ys.min()
         walk_gif(walk, bbox([f["d"] for f in walk + [raised]]), out / f"walk_{tag}.gif", GAME_H / fig_h)
         # the walk's widest frames: the feet furthest apart
         spread = [abs(T["legA.hand"][1][0] - T["legB.hand"][1][0]) for T in poses]
         wide = sorted(range(frames), key=lambda i: -spread[i])[:2]
         rows = [(f"{tag} walk {i}", walk[i], joints_at(poses[i])) for i in sorted(wide)] + [(f"{tag} arm raise", raised, joints_at(Tr))]
         joint_strip(rows, out / f"joints_{tag}.png")
+        thickness_strip(walk[wide[0]], poses[wide[0]], B, pieces, order, out / f"thickness_{tag}.png", raised, Tr)
         game = [pp.on_bg(raised[k]) for k, _ in VARIANTS] + [pp.on_bg(walk[wide[0]][k]) for k, _ in VARIANTS]
         box = bbox([raised["d"], walk[wide[0]]["d"]]); kk = GAME_H / fig_h
         game = [g.crop(box) for g in game]; game = [g.resize((round(g.width * kk), round(g.height * kk)), Image.LANCZOS) for g in game]
         imageops.save(labelled(game, [k for k, _ in VARIANTS] * 2), out / f"gamesize_{tag}.png")
-        res[v] = (w, colour, {k: round(s * 1000, 1) for k, s in secs.items()}, int(fig_h))
+        res[v] = (w, colour, {k: round(s * 1000, 1) for k, s in secs.items()}, int(fig_h), th)
         print(build, cid, v, "line", w, colour, "ms/frame", res[v][2], "figure px", int(fig_h), flush=True)
     return res
 
@@ -285,11 +386,11 @@ def newest_cut(build):
 
 
 if __name__ == "__main__":
-    out = Path(sys.argv[1]) if len(sys.argv) > 1 else ws.ai_dir().parents[1] / "work" / "review" / "2026-11-30-a11-outline"
+    out = Path(sys.argv[1]) if len(sys.argv) > 1 else ws.ai_dir().parents[1] / "work" / "review" / "2026-11-30-a11-outline" / "e"
     out.mkdir(parents=True, exist_ok=True)
     for build in ("halforc.male", "elf.female", "human.female"):
         cid = newest_cut(build)
         if cid:
-            bench(build, cid, out)
+            print(build, "candidate", cid, flush=True); bench(build, cid, out)
         else:
             print(build, "has no cut candidate on disk")

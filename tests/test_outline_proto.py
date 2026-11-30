@@ -19,4 +19,9 @@ assert (s[200, 199:202, :3].astype(int).sum(-1) < 100).all()           # the inn
 line = op.outer_line([("p", s)], w, col)
 g = line[..., 3] > 0
 assert g[disc].all() and g[200, 200 + 60 + w] and not g[200, 200 + 60 + w + 2]
+lvl = op.dark_level({"p": (rgba, None, "p")}, ["p"])
+e = op.inner_stroke(s, w, col)                                         # (e) on the stripped disc: the line comes back w wide
+assert (e[..., 3] == s[..., 3]).all() and tuple(e[200, 200 + 60 - w + 1, :3]) == col and tuple(e[200, 200 + 60 - w - 1, :3]) != col
+assert (op.inner_stroke(rgba, w, col, lvl)[..., :3] == rgba[..., :3]).all()   # (e2) with the baked line in place: nothing added
+assert (op.outer_runs(op.inner_stroke(rgba, w, col), lvl, [200]) == w).all()
 print("ok")
