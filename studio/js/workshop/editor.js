@@ -265,7 +265,8 @@ function paPickers(o) {   // a slot header's two dropdowns: what it wears, and t
   const S = PA.its, F = PA.fcs, C = PA.rampCols || {}, g = paG(o.gid), sx = b => b ? ({ male: "♂", female: "♀", unisex: "⚥" }[b.split(".")[1]] || b) : "?";
   const cell = chips => `<span class="rcell">${chips}</span>`;
   if (o.kind === "hair" || o.kind === "face") {
-    const lst = F ? (F.kinds[o.kind] || []).filter(c => c.files.includes("layer_front.png")).reverse() : [];
+    // only what may show on this build (a face from a cut belongs to its own build: c.only)
+    const lst = F ? (F.kinds[o.kind] || []).filter(c => c.files.includes("layer_front.png") && (!c.only || c.only === PA.build)).reverse() : [];
     return (lst.length ? `<select data-pfk="${o.kind}" title="the ${o.kind} it wears"><option value="">none</option>${lst.map(c => `<option value="${c.id}" ${g && g.id === c.id ? "selected" : ""}>${c.id}${c.in_set ? " ✓" : ""}${c.meta.edited ? " · edited" : ""}${c.meta.on && c.meta.on !== PA.build ? ` · on ${sx(c.meta.on)}` : ""}</option>`).join("")}</select>`
       : `<select disabled><option>(none made yet)</option></select>`) + cell(paChip(o.kind, "", o.kind === "hair" ? "hair" : "eyes", !!g));
   }
@@ -602,9 +603,12 @@ function paRampChanged(gid) { for (const k of Object.keys(PA.rc)) if (k.includes
 function paDefaultCand(st) { return st.approved || (st.candidates.length ? st.candidates[st.candidates.length - 1].id : null); }
 async function paSetPuppet(race, sex, id, plain) {   // the base model; another race (or plain) takes the items, hair and face off
   const others = PA.groups.filter(g => g.gid !== "puppet"), drop = plain || race !== PA.race;
-  const lose = [paG("puppet"), ...(drop ? others : [])].filter(g => g && paGroupDirty(g.gid));
+  const fg = paG("face"), fc = fg && PA.fcs && (PA.fcs.kinds.face || []).find(c => c.id === fg.id);
+  const misfit = !drop && fc && fc.only && fc.only !== `${race}.${sex}`;   // a face from another build's cut comes off
+  const lose = [paG("puppet"), ...(drop ? others : misfit ? [fg] : [])].filter(g => g && paGroupDirty(g.gid));
   if (lose.length && (PA.race !== race || PA.sex !== sex || PA.id !== id || drop) && !confirm(`Discard the unsaved edits of ${lose.map(g => g.label).join(", ")}?`)) { await paFillPickers(); return; }
   if (drop) { others.forEach(g => paDropCache(g.gid)); PA.groups = PA.groups.filter(g => g.gid === "puppet"); }
+  else if (misfit) { paDropCache("face"); PA.groups = PA.groups.filter(g => g.gid !== "face"); }
   PA.race = race; PA.sex = sex; PA.build = `${race}.${sex}`; PA.mask = null;
   if (!id) id = paDefaultCand(await get("character.paint_state", { build: PA.build }));
   PA.id = id; paRemember();

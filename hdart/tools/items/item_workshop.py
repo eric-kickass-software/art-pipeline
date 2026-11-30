@@ -1068,7 +1068,7 @@ def editor_walk(race, build, pcid, view, items, hair=None, face=None, skin=None,
         if not e or not e.get("id"):
             return None
         d = pf.out_dir(race, kind) / e["id"]; f, fl = d / f"layer_{view}.png", d / f"levels_{view}.png"
-        if not f.exists():
+        if not f.exists() or not pf.fits(d, build):   # a face harvested from another build's cut isn't worn here
             return None
         if kind == "hair":
             if e.get("ramp") and fl.exists():

@@ -13,11 +13,13 @@ function fcCard(kind) {
   const cands = st.kinds[kind].slice().reverse().map(c => {
     if (c.progress) return progressCard(c.progress, `data-fcarc="${c.id}" data-kind="${kind}"`);
     const u = (f) => FC.urls[`${kind}|${c.id}|${f}`] || `${img(c.dir + "/" + f)}&_t=${c.stamp}`;
-    const files = kind === "hair" ? ["prev_male_front.png", "prev_male_back.png", "prev_female_front.png", "prev_female_back.png"] : ["head_male.png", "head_female.png"];
+    const only = c.only ? c.only.split(".")[1] : null;   // a face from a cut: only its own build's head
+    const files = (kind === "hair" ? ["prev_male_front.png", "prev_male_back.png", "prev_female_front.png", "prev_female_back.png"] : ["head_male.png", "head_female.png"])
+      .filter(f => !only || f.includes(`_${only}`));
     const keyed = c.meta.keyed || {}, nokey = Object.values(keyed).some(n => n === 0);
     return `<div class="pcand ${c.in_set ? "on" : ""}" style="width:auto">
       <div class="row" style="gap:3px;margin:0;flex-wrap:nowrap">${files.filter(f => c.files.includes(f)).map(f => `<img loading="lazy" src="${u(f)}" style="width:${kind === "hair" ? 120 : 170}px;height:${kind === "hair" ? 120 : 170}px;background:#c4c6cc;border-radius:3px" title="${f}">`).join("")}</div>
-      <div class="hint">${c.meta.from_cut ? `from the figure, cut ${c.meta.cut} (${c.meta.on})` : c.meta.from_paint ? `from paint ${c.meta.paint} (${c.meta.on})` : `seed ${c.meta.seed ?? "?"} · on ${c.meta.on || "?"}`}${nokey ? ` · <span style="color:var(--warn)">${kind === "hair" ? "hair" : "irises"} not keyed: can't be recoloured</span>` : ""}${(c.meta.clipped || []).length ? ` · <span style="color:var(--warn)">cut flat by the canvas top (${c.meta.clipped.join(", ")})</span>` : ""}</div>
+      <div class="hint">${c.meta.from_cut ? `from the figure, cut ${c.meta.cut} (${c.meta.on})` : c.meta.from_paint ? `from paint ${c.meta.paint} (${c.meta.on})` : `seed ${c.meta.seed ?? "?"} · on ${c.meta.on || "?"}`}${c.only ? ` · <b>only for ${esc(c.only)}</b>` : ""}${nokey ? ` · <span style="color:var(--warn)">${kind === "hair" ? "hair" : "irises"} not keyed: can't be recoloured</span>` : ""}${(c.meta.clipped || []).length ? ` · <span style="color:var(--warn)">cut flat by the canvas top (${c.meta.clipped.join(", ")})</span>` : ""}</div>
       <div class="row" style="gap:4px;margin:0"><button data-fcset="${c.id}" data-kind="${kind}" data-on="${c.in_set ? 0 : 1}" style="flex:1">${c.in_set ? "✓ in the set" : "Add to the set"}</button>
         <button data-fcedit="${c.id}" data-kind="${kind}" title="Edit the layer in the Parts editor">Edit</button>
         ${c.in_set ? "" : `<button data-fcarc="${c.id}" data-kind="${kind}" title="Archive (moves to archive/workshop/face/)" style="width:auto;padding:2px 8px">✕</button>`}</div></div>`; }).join("");
