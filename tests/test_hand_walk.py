@@ -31,6 +31,31 @@ def test_trim_and_keep_follow_the_cut_line():
     assert k[30, 5] and k[10, 15] and not k[10, 2]                       # hand side; under the forearm; beside it: no
 
 
+def test_weapon_layers_show_the_nearer_surface():
+    rng = np.random.default_rng(3)
+    H = rng.random((30, 30)) > 0.4; C = rng.random((30, 30)) > 0.4
+    ZH = rng.random((30, 30)); ZC = rng.random((30, 30))
+    under, weapon, fingers = hp.split_layers(H, ZH, C, ZC)
+    assert (under == H).all() and (weapon == C).all() and not (fingers & ~H).any()
+    # every weapon pixel: shown by exactly one layer of the order under < weapon < fingers (the last drawn wins)
+    top = np.where(fingers, 2, np.where(weapon, 1, np.where(under, 0, -1)))
+    both = H & C
+    assert ((top[both] == 2) == (ZH[both] <= ZC[both])).all()          # the hand in front: the fingers show
+    assert (top[C & ~H] == 1).all() and (top[H & ~C] == 2).all()
+
+
+def test_extra_layers_follow_their_slot():
+    order = ["armA.hand", "armA.lower", "torso", "armB.hand", "armB.lower"]
+    extra = [("armB.weapon", None, "armB.hand", "armB.hand"), ("armB.fingers", None, "armB.hand", "armB.weapon")]
+    assert hw.with_extra(order, extra) == ["armA.hand", "armA.lower", "torso", "armB.hand", "armB.weapon",
+                                           "armB.fingers", "armB.lower"]
+
+
+def test_grip_radius_key_is_nearest_solved():
+    meta = {"grips": {"grip_saber": {"variants": {"v": {"0.050": {}, "0.065": {}, "0.080": {}}}}}}
+    assert hw.grip_radius_key(meta, "grip_saber", "v", 0.07) == ("0.065", 0.005)
+
+
 def test_swapped_wrist_sits_on_template_wrist():
     W = np.array([380.0, 120.0]); A = np.array([380.0, 520.0])
     a = hp._unit(A - W)

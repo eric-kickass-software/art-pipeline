@@ -186,7 +186,44 @@ def passes(raw, name):
         p = raw / f"{name}.hand_{tag}.png"
         if p.exists():
             out[tag] = np.asarray(Image.open(p).convert("RGB")).astype(np.float32) / 255
+    p = raw / f"{name}.cyl_k.png"               # pass 4: a weapons.json weapon's material ids
+    if p.exists():
+        out["wid"] = np.floor(np.asarray(Image.open(p).convert("RGB"))[..., 0].astype(np.float32) / 255 * 8).astype(np.int16)
     return out
+
+
+def split_layers(H, ZH, C, ZC):
+    """The three layers of a held weapon (bool masks): under = the whole hand, weapon = the weapon, fingers = the hand
+    where it is in front of the weapon or off it. Drawn under < weapon < fingers, every pixel shows the nearer surface."""
+    behind = H & C & (ZH > ZC)
+    return H, C, H & ~behind
+
+
+# pass 4: weapon materials (weapons.json "mats" order): lit, shadow, highlight
+WEAPON_MATS = [dict(lit=(196, 200, 208), shadow=(132, 138, 150), hl=(238, 240, 244)),     # steel
+               dict(lit=(150, 138, 120), shadow=(96, 86, 76), hl=(196, 184, 160)),       # metal (iron, brass-dark)
+               dict(lit=(122, 78, 52), shadow=(78, 48, 34), hl=(160, 110, 76)),          # grip (leather)
+               dict(lit=(150, 104, 62), shadow=(102, 68, 40), hl=(188, 140, 90))]        # wood
+
+
+def _shade_ids(mask, N, Z, ids, line, lw_ss, inner_ss):
+    """The weapon's toon: _shade's lines on the whole weapon, the colours per material id, and a line where the
+    material changes."""
+    img = _shade(mask, N, Z, dict(WEAPON, line=line), lw_ss, inner_ss)
+    isline = np.abs(img[..., :3] - np.array(line, np.float32)).sum(-1) < 1
+    d = N @ (LIGHT / np.linalg.norm(LIGHT))
+    for i, c in enumerate(WEAPON_MATS):
+        m = mask & (ids == i) & ~isline
+        lit, sh, hl = (np.array(c[k], np.float32) for k in ("lit", "shadow", "hl"))
+        col = np.where((d > 0.08)[..., None], lit, sh)
+        col = np.where((d > 0.86)[..., None], hl, col)
+        img[m, :3] = col[m]
+    k = max(1, SS // 2)
+    seam = np.zeros_like(mask)
+    for ax in (0, 1):
+        seam |= mask & np.roll(mask, k, ax) & (ids != np.roll(ids, k, ax))
+    img[_dil(seam, max(0.0, inner_ss - 1)) & mask, :3] = line
+    return img
 
 
 # ----------------------------------------------------------------------------- 2D fit
@@ -379,9 +416,13 @@ def toon(B, view, arm, m, R, F, cols=None, details=True, wrist_blend=False, keep
         H = H & ~cut
     if "cyl" in R:
         C, NC, ZC = _sample(F, box, list(R["cyl"]), res)
-        layers["weapon"] = _shade(C, NC, ZC, dict(WEAPON, line=cols["line"]), lw_ss, in_ss)
-        behind = H & C & (ZH > ZC)
-        fing = layers["hand"].copy(); fing[behind, 3] = 0
+        if "wid" in R:
+            ids, = _sample(F, box, [R["wid"]], res)
+            layers["weapon"] = _shade_ids(C, NC, ZC, ids, cols["line"], lw_ss, in_ss)
+        else:
+            layers["weapon"] = _shade(C, NC, ZC, dict(WEAPON, line=cols["line"]), lw_ss, in_ss)
+        _, _, front = split_layers(H, ZH, C, ZC)
+        fing = layers["hand"].copy(); fing[~front, 3] = 0
         layers["under"], layers["fingers"] = layers["hand"], fing
     out = {}
     for k, im in layers.items():

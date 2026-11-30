@@ -191,11 +191,26 @@ def own_parts(B, view):
     return dict(B["parts"][view])
 
 
-def walk_frames(B, view, parts, frames=FRAMES):
-    """The walk of a part set, posed as puppet_paint.render_previews poses a candidate's walk gif (rig px, RGBA)."""
-    spec = B["spec"]; order = spec["views"][view]["order"]
-    P = rig.pivots(spec, view, parts)
-    B2, pieces = pt.rig_from(ppaint.walk_rig(spec, view), P); B2["rigid"] = (pieces, order)
+def with_extra(order, extra):
+    """The draw order with extra layers [(name, rgba, bone, after)] each inserted right after `after`."""
+    order = list(order)
+    for name, _, _, after in extra:
+        order.insert(order.index(after) + 1, name)
+    return order
+
+
+def walk_frames(B, view, parts, frames=FRAMES, extra=()):
+    """The walk of a part set, posed as puppet_paint.render_previews poses a candidate's walk gif (rig px, RGBA).
+    extra: layers [(name, rgba, bone, after)] that move with `bone` (a held weapon and the fingers over it)."""
+    spec = B["spec"]; base = spec["views"][view]["order"]
+    P = rig.pivots(spec, view, {n: parts[n] for n in base})
+    for name, rgba, bone, _ in extra:
+        P[name] = (rgba, None, P[bone][2])
+    order = with_extra(base, extra)
+    B2, pieces = pt.rig_from(ppaint.walk_rig(spec, view), P)
+    for name, _, bone, _ in extra:
+        pieces[name] = (pieces[name][0], pieces[name][1], bone)
+    B2["rigid"] = (pieces, order)
     return [pp.render(B2, view, i / frames) for i in range(frames)], B2
 
 
@@ -314,6 +329,161 @@ def run_walk(build, meta, out):
     return B, G, var, nums
 
 
+# ----------------------------------------------------------------------------- part 3: weapons held, three layers
+WRES, WORTHO, WZSPAN = 1280, 6.0, 6.0      # the weapon renders: wide enough for a 2.3 hand-length blade
+HELD = (("grip_hammer", "sword"), ("grip_saber", "sword"), ("grip_hammer", "mace"))
+
+
+def weapons_doc():
+    return json.loads((config.ROOT / "blender" / "assets" / "weapons.json").read_text(encoding="utf-8"))
+
+
+def grip_radius_key(meta, grip, var, r):
+    """The solved radius of a grip nearest a weapon's handle radius (the key in hands_mpfb.json) and the gap."""
+    keys = list(meta["grips"][grip]["variants"][var])
+    k = min(keys, key=lambda s: abs(float(s) - r))
+    return k, round(r - float(k), 4)
+
+
+def weapon_jobs(meta, var):
+    """Relaxed (for the fit) and each held weapon per camera and side, at the weapon render size; the forearm roll as
+    pass 3 (grip_build_jobs), the grip's pitch where it has one."""
+    wd = weapons_doc()
+    jobs = []
+    for v in hp.CAMS:
+        az, el = hp.CAMS[v]
+        for s in "LR":
+            near = s == hp.NEAR_SIDE[v]
+            jobs.append(dict(name=f"{v}_relaxed_{s}", pose="relaxed", side=s, az=az, el=el))
+            for grip, w in HELD:
+                G = hp.mpfb_grip_def(grip)
+                k, _ = grip_radius_key(meta, grip, var, wd[w]["r"])
+                j = dict(name=f"{v}_{grip}_{w}_{s}", pose=grip, side=s, az=az, el=el, weapon=w, r=k)
+                if G.get("pitch"):
+                    j["pitch"] = G["pitch"]
+                else:
+                    j["roll"] = (hp.NEAR_ROLL if near else hp.FAR_ROLL)[v]
+                jobs.append(j)
+    return jobs
+
+
+def grip_fit(F, Rg):
+    """The relaxed hand's fit, re-anchored on the held render's own wrist and axis points (the roll / pitch move them
+    in the render), same scales."""
+    pts = Rg["info"]["pts"]
+    W, A = np.array(pts["wrist"][:2]), np.array(pts["axis"][:2])
+    a = hp._unit(A - W)
+    return dict(F, W=W, a=a, c=hp._perp(a))
+
+
+def held_layers(B, view, arm, raw, grip, weapon):
+    """One hand holding a weapon: the toon layers under / weapon / fingers (+ held = the three composed) on the paint
+    canvas, in the build's skin levels, with the cut-line join; and the trimmed forearm."""
+    m = hp.measure(B, view, arm)
+    m.update(skin_cols(B, view, arm)); m["lw"] = max(1.5, HAND_LW * m["lw"])
+    Rr = hp.passes(raw, f"{view}_relaxed_{m['side']}")
+    F = hp.fit(Rr, m)
+    Rg = hp.passes(raw, f"{view}_{grip}_{weapon}_{m['side']}")
+    line = cut_line(B, view, arm)
+    lower = trim_lower(B["parts"][view][f"{arm}.lower"], line) if line is not None else B["parts"][view][f"{arm}.lower"]
+    keep = keep_mask(lower, line) if line is not None else None
+    L = hp.toon(B, view, arm, m, Rg, grip_fit(F, Rg), details=True, wrist_blend=True, keep=keep)
+    L["lower"] = lower
+    return L
+
+
+def held_parts(B, view, arm, L):
+    """(parts, extra) for a figure holding: the hand slot gets the under layer, the weapon and the fingers follow it in
+    the draw order (so the forearm, drawn after, stays over both), moving with the hand."""
+    parts = own_parts(B, view)
+    parts[f"{arm}.hand"] = L["under"]; parts[f"{arm}.lower"] = L["lower"]
+    h = f"{arm}.hand"
+    extra = [(f"{arm}.weapon", L["weapon"], h, h), (f"{arm}.fingers", L["fingers"], h, f"{arm}.weapon")]
+    return parts, extra
+
+
+def _zoom_pad(rgba, c, half, size, bg=(236, 233, 228)):
+    """A square crop round c (the ground colour where it runs off the canvas), scaled to size px."""
+    im = Image.new("RGB", (2 * half, 2 * half), bg)
+    x0, y0 = int(round(c[0])) - half, int(round(c[1])) - half
+    im.paste(hp._on(rgba, bg), (-x0, -y0))
+    return im.resize((size, size), Image.LANCZOS)
+
+
+def compose_with(B, view, parts, extra):
+    order = with_extra(B["spec"]["views"][view]["order"], extra)
+    allp = dict(parts); allp.update({n: im for n, im, _, _ in extra})
+    return np.asarray(rig.compose({n: (allp[n], None, None) for n in order}, order))
+
+
+def weapon_sheet(B, raw, var, meta, out, gen_hands):
+    """weapons_<build>.png: per held weapon, the near hand's three layers apart and composed (front), then on the
+    puppet (front, back; near hand; the far hand front with the sword); and walk_weapon_<build>.gif (front | back, the
+    sword in grip_hammer in the near hand, the other hand generic relaxed)."""
+    wd = weapons_doc()
+    build = B["build"]
+    near, far = "armB", "armA"
+    rows, nums = [], {}
+    for grip, w in HELD:
+        k, gap = grip_radius_key(meta, grip, var, wd[w]["r"])
+        nums[f"{grip}+{w}"] = dict(r=wd[w]["r"], solved_r=float(k), gap=gap)
+        L = held_layers(B, "front", near, raw, grip, w)
+        x0, y0, x1, y1 = L["box"]
+        cells = []
+        for key in ("under", "weapon", "fingers", "held"):
+            im = hp._on(Image.fromarray(L[key]).crop(L["box"]), (236, 233, 228))
+            s = 300 / max(im.width, im.height)
+            cells.append(hp._label(im.resize((int(im.width * s), int(im.height * s)), Image.LANCZOS),
+                                   f"front near: {key}" + (f"\n{grip} + {w}" if key == "under" else "")))
+        for v, arm in (("front", near), ("back", near)) + ((("front", far),) if w == "sword" and grip == "grip_hammer" else ()):
+            Lv = L if (v, arm) == ("front", near) else held_layers(B, v, arm, raw, grip, w)
+            parts, extra = held_parts(B, v, arm, Lv)
+            other = far if arm == near else near
+            parts[f"{other}.hand"] = gen_hands[v]["hands"][f"{other}.hand"]
+            parts[f"{other}.lower"] = gen_hands[v]["hands"].get(f"{other}.lower", parts[f"{other}.lower"])
+            comp = compose_with(B, v, parts, extra)
+            bx = Lv["box"]; c = np.array([(bx[0] + bx[2]) / 2, (bx[1] + bx[3]) / 2])
+            half = int(max(bx[2] - bx[0], bx[3] - bx[1]) / 2 + 30)
+            cells.append(hp._label(_zoom_pad(comp, c, half, 300), f"on the puppet: {v}, {'near' if arm == near else 'far'}"))
+        rows.append(hp._grid(cells, 7))
+    w_ = max(r.width for r in rows)
+    sh = Image.new("RGB", (w_, sum(r.height for r in rows) + 30), (250, 250, 250)); y = 30
+    hp._label(sh, f"{build} ({B['d'].name}), {var}: weapons from blender/assets/weapons.json held as three layers "
+                  f"(under < weapon < fingers); " + "; ".join(f"{k}: handle r {n['r']} on the grip solved at {n['solved_r']}"
+                                                                for k, n in nums.items()), (8, 8))
+    for r in rows:
+        sh.paste(r, (0, y)); y += r.height
+    imageops.save(sh, out / f"weapons_{build}.png")
+    # the walk, the sword in grip_hammer in the near hand
+    sets = []
+    for v in hp.CAMS:
+        Lv = held_layers(B, v, near, raw, "grip_hammer", "sword")
+        parts, extra = held_parts(B, v, near, Lv)
+        parts[f"{far}.hand"] = gen_hands[v]["hands"][f"{far}.hand"]
+        parts[f"{far}.lower"] = gen_hands[v]["hands"].get(f"{far}.lower", parts[f"{far}.lower"])
+        fr, _ = walk_frames(B, v, parts, extra=extra)
+        sets.append((v, fr))
+    big = []
+    for i in range(FRAMES):
+        ims = [pp.on_bg(fr[i]).crop(_bbox(fr, 14)) for _, fr in sets]
+        small = [pp.on_bg(fr[i]).resize((64, 64), Image.BOX).resize((256, 256), Image.NEAREST) for _, fr in sets]
+        big.append(_row(ims + small, [f"{v}: sword, hammer grip" for v, _ in sets] + [f"{v}, 64 px x4" for v, _ in sets]))
+    save_gif(big, out / f"walk_weapon_{build}.gif")
+    return nums
+
+
+def run_weapons(build, meta, out):
+    B = hp.load(build, CIDS.get(build))
+    var, _ = pick_variant(B, meta)
+    raw = cache_dir() / "weapons" / var
+    secs = hp.render_passes(raw, res=WRES, ortho=WORTHO, jobs=weapon_jobs(meta, var), model="mpfb", variant=var,
+                            z_span=WZSPAN)
+    G = generic_hands(B, cache_dir() / "mpfb" / var)
+    nums = weapon_sheet(B, raw, var, meta, out, G)
+    print(f"[hands4] {build}: weapons ({secs:.0f} s Blender)", flush=True)
+    return dict(variant=var, blender_s=round(secs, 1), **nums)
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser()
     ap.add_argument("--builds", nargs="*", default=list(CIDS))
@@ -329,6 +499,8 @@ def main(argv=None):
         if "walk" in a.stages:
             _, _, _, n = run_walk(b, meta, out)
             nums.setdefault(b, {})["walk"] = n
+        if "weapons" in a.stages:
+            nums.setdefault(b, {})["weapons"] = run_weapons(b, meta, out)
     p.write_text(json.dumps(nums, indent=1))
 
 

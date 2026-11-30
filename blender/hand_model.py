@@ -243,8 +243,8 @@ def mat_depth():
     nt.nodes.clear()
     cam = nt.nodes.new("ShaderNodeCameraData")
     mr = nt.nodes.new("ShaderNodeMapRange")
-    mr.inputs["From Min"].default_value = DIST - 1.0
-    mr.inputs["From Max"].default_value = DIST + 1.0
+    mr.inputs["From Min"].default_value = DIST - ZSPAN / 2
+    mr.inputs["From Max"].default_value = DIST + ZSPAN / 2
     mr.clamp = True
     em = nt.nodes.new("ShaderNodeEmission")
     out = nt.nodes.new("ShaderNodeOutputMaterial")
@@ -364,6 +364,80 @@ def build_prims(P):
     ob = bpy.data.objects.new("cyl", me)
     bpy.context.scene.collection.objects.link(ob)
     return ob
+
+
+# ---------------------------------------------------------------------------- pass 4: weapons from assets/weapons.json
+def weapons_doc():
+    p = os.path.join(os.path.dirname(os.path.abspath(__file__)), "assets", "weapons.json")
+    return json.load(open(p, encoding="utf-8")) if os.path.exists(p) else {}
+
+
+def weapon_from_json(kind, H, doc):
+    """A weapon of weapons.json held on the handle H (model space): weapon space (x striking direction, y flat, z the
+    grip axis, the grip point at the origin) -> c + e2 x + e1 y + a z, with the handle axis moved along e1 (away from
+    the palm) by the weapon's radius minus the solved grip's, so the handle surface stays on the palm. Every vertex
+    carries the colour attribute "wid" (red = (material id + 0.5) / 8). Returns (object, the handle centre used)."""
+    W = doc[kind]
+    a, e1, e2 = _frame(H["axis"])
+    c = Vector(H["c"]) + e1 * (W["r"] - H["r"]) - a * Vector(W["grip"]).dot(Vector((0, 0, 1)))
+    R = Matrix((e2, e1, a)).transposed().to_4x4()
+    base = Matrix.Translation(c) @ R
+    bm = bmesh.new()
+    ids = []
+    mats = doc["mats"]
+
+    def add(fn):
+        n0 = len(bm.verts)
+        fn()
+        bm.verts.ensure_lookup_table()
+        ids.extend([mats.index(p["mat"])] * (len(bm.verts) - n0))
+
+    for p in W["parts"]:
+        k = p["kind"]
+        if k in ("cyl", "cone"):
+            z0, z1 = p["z"]
+            r0, r1 = (p["r"], p["r"]) if k == "cyl" else p["r"]
+            M = base @ Matrix.Translation((0, 0, (z0 + z1) / 2))
+            add(lambda: bmesh.ops.create_cone(bm, cap_ends=True, segments=40, radius1=r0, radius2=r1, depth=z1 - z0,
+                                              matrix=M))
+        elif k == "sphere":
+            M = base @ Matrix.Translation((0, 0, p["z"]))
+            add(lambda: bmesh.ops.create_uvsphere(bm, u_segments=24, v_segments=12, radius=p["r"], matrix=M))
+        elif k == "box":
+            M = base @ Matrix.Translation(p["c"]) @ Matrix.Diagonal((*p["size"], 1))
+            add(lambda: bmesh.ops.create_cube(bm, size=1.0, matrix=M))
+        elif k == "flanges":
+            for i in range(p["n"]):
+                th = 2 * math.pi * (i + 0.5) / p["n"]
+                M = base @ Matrix.Rotation(th, 4, "Z") @ Matrix.Translation((p["out"], 0, p["z"])) \
+                    @ Matrix.Diagonal((*p["size"], 1))
+                add(lambda: bmesh.ops.create_cube(bm, size=1.0, matrix=M))
+        elif k == "blade":
+            z0, z1 = p["z"]; w, t, tip = p["w"] / 2, p["t"] / 2, p["tip"]
+            zt = z1 - tip
+            ring = lambda z, s: [(w * s, 0, z), (0, t * s, z), (-w * s, 0, z), (0, -t * s, z)]   # a diamond section
+
+            def blade():
+                vs = [bm.verts.new(base @ Vector(q)) for q in ring(z0, 1.0) + ring(zt, 0.9)]
+                pt_ = bm.verts.new(base @ Vector((0, 0, z1)))
+                bm.faces.new(vs[3::-1])
+                for i in range(4):
+                    j = (i + 1) % 4
+                    bm.faces.new((vs[i], vs[j], vs[4 + j], vs[4 + i]))
+                    bm.faces.new((vs[4 + i], vs[4 + j], pt_))
+            add(blade)
+    bmesh.ops.recalc_face_normals(bm, faces=bm.faces)     # the frame is left-handed (a mirror): fix the winding
+    me = bpy.data.meshes.new("cyl")
+    bm.to_mesh(me)
+    bm.free()
+    for pg in me.polygons:
+        pg.use_smooth = pg.area < 0.004
+    at = me.color_attributes.new("wid", "FLOAT_COLOR", "POINT")
+    for i, m_ in enumerate(ids):
+        at.data[i].color = ((m_ + 0.5) / 8, 0.0, 0.0, 1.0)
+    ob = bpy.data.objects.new("cyl", me)
+    bpy.context.scene.collection.objects.link(ob)
+    return ob, c
 
 
 def roll_pitch(job):
@@ -502,10 +576,11 @@ def mat_attr(name):
 
 
 def main():
-    global VOXEL
+    global VOXEL, ZSPAN, WDOC
     a = args()
     cfg = json.load(open(a["jobs"], encoding="utf-8"))
     out, res, ortho = cfg["out"], int(cfg.get("res", 768)), float(cfg.get("ortho", 1.6))
+    ZSPAN, WDOC = float(cfg.get("z_span", 2.0)), weapons_doc()
     VOXEL, g = float(cfg.get("voxel", 0.007)), float(cfg.get("girth", 1.0))
     mpfb = cfg.get("model", "capsule") == "mpfb"
     if mpfb:
@@ -526,9 +601,10 @@ def main():
     cam.data.clip_start, cam.data.clip_end = 0.1, 40
     hands, rigs, twins = {}, {}, {}
     cyl = None if mpfb else build_cyl()
-    md, mk = mat_attr("d"), mat_attr("k")
+    md, mk, mw = mat_attr("d"), mat_attr("k"), mat_attr("wid")
     for job in cfg["jobs"]:
         M = side_matrix(job["side"])
+        wid = False
         held = job["pose"] == "grip" or job["pose"].startswith("grip_")
         if mpfb:
             M = M @ roll_pitch(job)
@@ -546,6 +622,8 @@ def main():
                 Hh = dict(rec["handle"], hand_w=mv["hand_width"])
                 CYL.update(c=tuple(Hh["c"]), axis=tuple(Hh["axis"]), r=Hh["r"], length=Hh["length"])
                 prims = weapon_prims(job.get("weapon") or G["weapon"], Hh)
+                if job.get("weapon") in WDOC:            # pass 4: a weapon of weapons.json
+                    prims = ("json", job["weapon"], Hh)
                 if G.get("pair") and not job.get("single"):
                     pair = pair_matrix(Hh, G["pair"]["spacing"] * mv["hand_width"], G["pair"]["roll"])
             else:
@@ -563,7 +641,12 @@ def main():
                 detail_attrs(hands[var], rigs[var], Q)
             if cyl is not None:
                 bpy.data.objects.remove(cyl)
-            cyl = build_prims(prims)
+            wid = isinstance(prims, tuple) and prims[0] == "json"
+            if wid:
+                cyl, hc = weapon_from_json(prims[1], prims[2], WDOC)
+                CYL.update(c=tuple(hc), r=WDOC[prims[1]]["r"])
+            else:
+                cyl = build_prims(prims)
             for k, r in rigs.items():
                 r.matrix_world = M @ MPFB_FLIP
                 hands[k].hide_render = k != key
@@ -616,7 +699,7 @@ def main():
         if mpfb and cfg.get("details", True):
             hand.data.materials.clear(); hand.data.materials.append(md); shoot(scene, base + ".hand_d.png", False)
             hand.data.materials.clear(); hand.data.materials.append(mk); shoot(scene, base + ".hand_k.png", False)
-        info = {"res": res, "ortho": ortho, "dist": DIST, "z_lo": DIST - 1.0, "z_span": 2.0, "az": job["az"],
+        info = {"res": res, "ortho": ortho, "dist": DIST, "z_lo": DIST - ZSPAN / 2, "z_span": ZSPAN, "az": job["az"],
                 "el": job["el"], "side": job["side"], "pose": job["pose"], "model": "mpfb" if mpfb else "capsule",
                 "variant": key if mpfb else None, "roll": job.get("roll", 0.0), "pitch": job.get("pitch", 0.0),
                 "pair": twin is not None,
@@ -630,6 +713,9 @@ def main():
             c, ax = Vector(CYL["c"]), Vector(CYL["axis"]).normalized()
             cyl.data.materials.clear(); cyl.data.materials.append(mn); shoot(scene, base + ".cyl_n.png", False)
             cyl.data.materials.clear(); cyl.data.materials.append(mz); shoot(scene, base + ".cyl_z.png", True)
+            if mpfb and wid:
+                cyl.data.materials.clear(); cyl.data.materials.append(mw); shoot(scene, base + ".cyl_k.png", False)
+                info["weapon"] = job["weapon"]
             info["pts"]["cyl_a"] = proj(tuple(c - ax * CYL["length"] / 2))
             info["pts"]["cyl_b"] = proj(tuple(c + ax * CYL["length"] / 2))
             info["cyl_r"] = CYL["r"]
@@ -642,4 +728,6 @@ def main():
 
 
 VOXEL = 0.007
+ZSPAN = 2.0             # the depth pass covers DIST +- ZSPAN / 2 (jobs.json "z_span": long weapons need more)
+WDOC = {}
 main()
