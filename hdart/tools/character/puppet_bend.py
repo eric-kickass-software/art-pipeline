@@ -5,7 +5,9 @@ parts (rotating at the wrist / ankle, at their own place in the template's draw 
 Per limb: upper and lower joined into one rest-pose image (`joined`), a mesh over its alpha (`Limb`), and per vertex
 weights for the bones torso / upper / lower (`weights`): a point near the elbow / knee follows both bones, blended over
 `blend` joint radii (two-bone linear blend skinning; the weight depends only on the signed distance from the joint's
-plane); the top of the upper arm / thigh can follow the torso by up to `root` ("soft root", 0 by default).
+plane); the top of the upper arm / thigh can follow the torso by up to `root` ("soft root", 0 by default). The zone
+is narrower on the inside of the fold than on the outside (INNER / OUTER x blend, picked per pose by `Limb.side`): an
+even zone squeezes the figure's own crease lines on the inside into broken dark bits and pinches the inner corner.
 
 The mesh is a sparse strip by default (`mesh="strip"`): cross-sections parallel to the joint's plane, two vertices
 each on the limb's outline bounds, `sections` of them across the blend zone and `stiff` bands on either side (about
@@ -33,6 +35,8 @@ SEGS = ("upper", "lower")
 BONES = ("torso", "upper", "lower")   # weight columns
 FRAMES = 8
 CLIPS = ("walk", "flex")
+INNER, OUTER = 0.4, 1.2  # the blend zone's width on the inside / outside of the fold, x blend (A11.15 pass 2)
+FOLD_TOP = "upper"        # which bone's triangles win where the bent limb overlaps itself
 
 
 def hard_alpha(rgba):
@@ -61,10 +65,11 @@ def joined(pieces: dict, figure=None, tol=30):
     if figure is not None:
         fig = np.asarray(figure)
         ov = al["upper"] & al["lower"] & (fig[..., 3] > 127)
-        match = np.zeros_like(ov)
-        for g in SEGS:
-            match |= al[g] & (np.abs(np.asarray(pieces[g])[..., :3].astype(int) - fig[..., :3]).sum(-1) < tol)
-        take = ov & match
+        near = {g: al[g] & (np.abs(np.asarray(pieces[g])[..., :3].astype(int) - fig[..., :3]).sum(-1) < tol)
+                for g in SEGS}
+        # the upper's own pixel (it matches the figure) stays as the stiff preview draws it; only its painted hidden
+        # end over the lower's own pixels gives way to the figure
+        take = ov & near["lower"] & ~near["upper"]
         out[take, :3] = fig[take, :3]; out[take, 3] = 255
     return out
 
@@ -103,12 +108,19 @@ def smooth(t):
     return t * t * (3 - 2 * t)
 
 
-def weights(Vt, ch, radius, blend=1.0, root=0.0):
+def weights(Vt, ch, radius, blend=1.0, root=0.0, inner=1.0, outer=1.0, side=0):
     """(n, 3) weights [torso, upper, lower] for rest-pose vertices Vt (rig px). `blend`: the blend zone around the
     elbow / knee in joint radii (0 = a hard cut, like the stiff pieces); `root`: how much the limb's top (at and above
-    the pivot, fading out one pivot radius down the bone) follows the torso."""
-    s_ = (Vt - ch["P"][1]) @ ch["n"]
+    the pivot, fading out one pivot radius down the bone) follows the torso. With `side` (+1 / -1: which side of the
+    joint, along perp(n), is the inside of the fold in this pose) the zone is `inner` x blend wide on the inside and
+    `outer` x blend on the outside, interpolated across the limb's width."""
+    q = Vt - ch["P"][1]
+    s_ = q @ ch["n"]
     w = max(blend * radius, 1e-3)
+    if side and blend > 0:
+        perp = np.array([-ch["n"][1], ch["n"][0]])
+        t = np.clip(side * (q @ perp) / radius, -1, 1) * 0.5 + 0.5      # 1 = inside of the fold, 0 = outside
+        w = np.maximum(w * (outer + (inner - outer) * t), 1e-3)
     h = smooth(s_ / w + 0.5) if blend > 0 else (s_ >= 0).astype(float)
     W = np.zeros((len(Vt), 3))
     W[:, 1] = 1 - h; W[:, 2] = h
@@ -173,34 +185,56 @@ def strip_mesh(al, ch, w, sections=8, stiff=6, margin=1.0):
 
 class Limb:
     """A limb's upper + lower as one mesh over its joined image, with skin weights per vertex."""
-    def __init__(self, img, ch, mesh="strip", blend=1.0, root=0.0, cell=3.0, sections=8, stiff=6):
+    def __init__(self, img, ch, mesh="strip", blend=1.0, root=0.0, cell=3.0, sections=8, stiff=6,
+                 inner=None, outer=None):
         self.img, self.ch, self.mesh = img, ch, mesh
+        self.inner = INNER if inner is None else inner
+        self.outer = OUTER if outer is None else outer
+        outer = self.outer
         al = img[..., 3] > 0
         self.radius = max(4.0, half_width(al, ch["P"][1], ch["n"]))
         if mesh == "dense":
             self.V, self.T = dense_mesh(al, cell)
         else:
-            self.V, self.T = strip_mesh(al, ch, max(blend, 0.05) * self.radius, sections, stiff)
+            self.V, self.T = strip_mesh(al, ch, max(blend, 0.05) * max(1.0, outer) * self.radius, sections, stiff)
         self.set_weights(blend, root)
 
     def set_weights(self, blend, root):
         self.blend, self.root = blend, root
-        self.W = weights(self.V, self.ch, self.radius, blend, root)
-        # draw order inside the limb: lower under upper, by each triangle's mean lower weight
-        tw = self.W[self.T].mean(1)
-        self.rank = np.argsort(np.argsort(-tw[:, 2], kind="stable"), kind="stable")
+        self.W, self.rank = self._weights(0)
 
-    def deform(self, X: dict):
+    def _weights(self, side):
+        """Weights and the triangles' draw rank for a fold on `side` (0 = straight / symmetric)."""
+        W = weights(self.V, self.ch, self.radius, self.blend, self.root, self.inner, self.outer, side)
+        # draw order inside the limb: lower under upper, by each triangle's mean lower weight
+        tw = W[self.T].mean(1)[:, 2] * (1 if FOLD_TOP == "lower" else -1)
+        return W, np.argsort(np.argsort(tw, kind="stable"), kind="stable")
+
+    def side(self, X: dict) -> int:
+        """Which side of the joint (along perp(n)) is the inside of the fold in pose X: the side the lower bone turns
+        toward, against the upper (0 when straight)."""
+        P1, d1 = self.ch["P"][1], self.ch["d"][1]
+        a = {b: X[b](np.stack([P1, P1 + d1])) for b in ("upper", "lower")}
+        du, dl = a["upper"][1] - a["upper"][0], a["lower"][1] - a["lower"][0]
+        turn = du[0] * dl[1] - du[1] * dl[0]            # + : turned toward rot90(d) (y down)
+        if abs(turn) < 1e-3 or self.inner == self.outer:
+            return 0
+        n = self.ch["n"]; perp = np.array([-n[1], n[0]]); r90 = np.array([-d1[1], d1[0]])
+        return int(np.sign(turn) * np.sign(r90 @ perp or 1.0))
+
+    def deform(self, X: dict, W=None):
         """Posed vertices (rig px): sum over bones of weight x that bone's rigid transform."""
+        W = self.W if W is None else W
         out = np.zeros_like(self.V)
         for i, b in enumerate(BONES):
-            w = self.W[:, i]
+            w = W[:, i]
             if w.any():
                 out += w[:, None] * X[b](self.V)
         return out
 
     def draw(self, canvas, X):
-        raster(canvas, self.img, self.V, self.deform(X), self.T, self.rank)
+        W, rank = self._weights(self.side(X))
+        raster(canvas, self.img, self.V, self.deform(X, W), self.T, rank)
 
 
 def raster(canvas, src, Vs, Vd, T, rank):

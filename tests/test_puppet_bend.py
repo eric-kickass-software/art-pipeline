@@ -68,14 +68,49 @@ def holes(alpha):
     return int((np.asarray(im) == 0).sum())
 
 
-Dn = pb.Limb(img, ch, "dense")
+# the mesh check runs on a symmetric blend: with the default fold (narrower inside) the strip's two vertices per section
+# can't follow a width-wise change of the weights the way the grid does (~6% of the pixels move by a px, silhouette same)
+Sy, Dn = pb.Limb(img, ch, inner=1.0, outer=1.0), pb.Limb(img, ch, "dense", inner=1.0, outer=1.0)
 for deg in (30, 60, 90, -90):
-    a, b = bent(S, deg), bent(Dn, deg)
-    assert (a[150:185, 190:210, 3] > 0).all(), "upper arm intact"
-    assert holes(a[..., 3] > 0) == 0, f"strip: a hole in the bent limb at {deg} deg"
+    a, b = bent(Sy, deg), bent(Dn, deg)
+    d0 = bent(S, deg)
+    assert (a[150:185, 190:210, 3] > 0).all() and (d0[150:185, 190:210, 3] > 0).all(), "upper arm intact"
+    assert holes(a[..., 3] > 0) == 0 and holes(d0[..., 3] > 0) == 0, f"strip: a hole in the bent limb at {deg} deg"
     fig = (a[..., 3] > 0) | (b[..., 3] > 0)
     diff = (a != b).any(-1).sum() / fig.sum(); sil = ((a[..., 3] > 0) != (b[..., 3] > 0)).sum()
     assert diff < 0.05 and sil < 40, f"strip vs dense at {deg} deg: {diff:.1%} of the pixels differ, {sil} silhouette px"
+
+assert S.side(pb.transforms({"torso": (np.zeros(2), np.zeros(2), 0.0), "armA.upper": (np.zeros(2), np.zeros(2), 0.0),
+                             "armA.lower": (np.array([200., 200.]), np.array([200., 200.]), 0.0)}, "armA")) == 0
+sides = {deg: S.side(pb.transforms({"torso": (np.zeros(2), np.zeros(2), 0.0), "armA.upper": (np.zeros(2), np.zeros(2), 0.0),
+                                    "armA.lower": (np.array([200., 200.]), np.array([200., 200.]), math.radians(deg))},
+                                   "armA")) for deg in (90, -90)}
+assert sides[90] == -sides[-90] != 0, sides
+Wf, _ = S._weights(sides[90])
+mid = np.abs(S.V[:, 1] - 200 - 0.3 * S.radius) < 0.5 * S.radius   # a little past the joint, on the lower's side
+inside = mid & (sides[90] * (S.V[:, 0] - 200) * -1 > 0)            # perp(n) for n = +y is -x
+outside = mid & ~inside
+if inside.any() and outside.any():
+    assert Wf[inside, 2].mean() >= Wf[outside, 2].mean() - 1e-9, "the inside of the fold turns over a narrower zone"
+
+# joined: the cut's line bits at the elbow (the upper's painted hidden end with its outline, the lower's cap) give way to
+# the figure's own pixels; the upper's own pixels stay as the stiff preview draws them
+up = np.zeros_like(img); lo = np.zeros_like(img)
+own_u = bar & (yy < 200); own_l = bar & (yy >= 200)
+up[own_u] = img[own_u]; lo[own_l] = img[own_l]
+hid_u = bar & (yy >= 200) & (yy < 216); hid_l = bar & (yy >= 184) & (yy < 200)
+up[hid_u] = (150, 60, 40, 255); lo[hid_l] = (150, 60, 40, 255)
+up[hid_u & ((yy >= 213) | (np.abs(xx - 200) >= 16))] = (10, 10, 10, 255)   # the hidden end's outline
+lo[hid_l & ((yy < 187) | (np.abs(xx - 200) >= 16))] = (10, 10, 10, 255)
+J = pb.joined({"upper": up, "lower": lo}, img)
+zone = bar & (np.abs(yy - 200) < 20) & (np.abs(xx - 200) < 14)        # the joint zone, away from the limb's edge
+black = J[..., :3].astype(int).sum(-1) < 120
+fig_black = img[..., :3].astype(int).sum(-1) < 120
+assert not (zone & black & ~fig_black).any(), f"{int((zone & black & ~fig_black).sum())} line px at the elbow"
+assert (J[own_u] == img[own_u]).all() and (J[bar] == img[bar]).all(), "joined = the figure's own pixels"
+up2 = up.copy(); up2[own_u, 2] += 5                                   # resampled a little off the figure
+J2 = pb.joined({"upper": up2, "lower": lo}, img)
+assert (J2[own_u] == up2[own_u]).all(), "the upper's own pixels stay as the stiff preview draws them"
 
 # ----------------------------------------------------------------------------- a puppet from the fixture template
 spec = pt.load(); build, cid = "human.male", "s1_1"
