@@ -812,12 +812,17 @@ def parts_from(order, shapes: dict, lab: np.ndarray) -> tuple:
 
 
 # Round joints. A limb turns about its pivot as a flat piece, so at a root joint (shoulder, hip) both parts are cut
-# round about it: a disc centred on the pivot, as wide as the figure is there (inside its outline). Inside a shoulder's
-# disc whichever of arm and torso is drawn on top (the view's `order`) shows the art, the other continues whole under
-# it; a hip's disc is always the torso's (the clothes cross it), a thigh under the torso continues under it, one drawn
-# over keeps out of it. A disc turned about its centre is the same disc, and the limb's pixels outside it stay outside
-# it, so turning the limb neither opens a gap nor swings a corner out. The
-# discs are recorded in the view (V["discs"], rig px) and recomputed on every cut from the joints, so a nudged pivot
+# round about it: a disc centred on the pivot, as wide as the figure is there (inside its outline). At every root joint
+# the part drawn on top (the view's `order`) owns its disc with the figure's own pixels (clothes too: a thigh over the
+# torso carries its wedge of briefs, A11.18) and shows a convex round end; the part under it continues whole under the
+# disc. A disc turned about its centre is the same disc, and the limb's pixels outside it stay outside it, so turning
+# the limb neither opens a gap nor swings a corner out.
+# Shoulders (A11.18): torso against upper arm follows the figure's drawn lines (_arm_border): one Dijkstra from arm
+# seeds and torso seeds at once, a step onto a baked line pixel costly, so the contour the figure draws where chest or
+# back overlaps the arm is the border; where it draws none (the shoulder's top) the disc's rim behind the bone counts
+# as a line. The arm drawn under the torso keeps what is visibly arm, its ball too, its disc grown out to the ball's
+# outline as its hidden cap; the arm drawn over owns its disc and what is visibly arm beyond it.
+# The discs are recorded in the view (V["discs"], rig px) and recomputed on every cut from the joints, so a nudged pivot
 # (with_joints) takes its disc along and a kept proposal stays good (the fit doesn't change).
 DISC_RANGE = (0.5, 1.6)   # a disc's radius against the joint's R, when the figure's width there can't be read
 DISC_BEHIND = 2.5         # how far (in disc radii) a limb's pixels behind its pivot go to the torso
@@ -825,6 +830,20 @@ LINE_DARK = 0.45          # a baked line pixel: below this share of the way from
                           # pixel within LINE_NEAR px (flat dark cloth or hair is not a line: it has no bright beside it)
 LINE_NEAR = 4
 LINE_STEP = 60            # ... and at least this much darker (sum of rgb) than that brightest pixel
+W_LINE = 60.0             # _arm_border: extra cost of a step onto a drawn line pixel (shading, straps and the collarbone
+                          # have a way round them, so they never cut a part; a contour has none)
+W_ARC = 60.0              # ... of a step onto the disc's rim behind the bone where the drawing has no line
+ARC_COS = 0.2             # ... the rim counts there where cos(angle to the bone) is below this (behind and to the sides)
+BOX_K = 1.15              # a shoulder's working box: pivot +- this x the upper bone's length
+SEED_T = (0.5, 0.95)      # arm seeds: this stretch of the upper bone (share of pivot -> elbow), then on towards the pivot
+SEED_MIN = 0.05           # ... until the first drawn line (the chest's contour can lie over the pivot) or this,
+SEED_W = 2.5              # ... within this many px of the bone; the forearm seeds the arm too
+FAR_SEED = 0.8            # torso seeds: torso pixels at least this x the box's half-size from the pivot and OFF_BONE disc
+OFF_BONE = 1.6            # radii off the upper bone, the spine, and the figure behind the pivot outside the disc
+BALL_MAX = 1.35           # a far arm's disc grows out to its ball's outline (above and outside the pivot) up to this x
+                          # its radius at the silhouette: a drawn ball bigger than the disc kept a notch at its top
+FLAP = 3                  # a torso piece the competition leaves between arm and chest no wider than this x the line
+                          # width (the armpit's crease) goes to the arm: it stuck out ragged when the arm rose
 
 
 def _box(p, r, N):
@@ -840,13 +859,14 @@ def _line_of(rgb, fg) -> tuple:
 
 def round_joints(V: dict, order, lab: np.ndarray, fg: np.ndarray, rgb: np.ndarray) -> tuple:
     """(lab, discs) with the shoulders and hips cut round (see above). Per root joint k: the disc's radius is the
-    pivot's distance to the background less the line (kept within DISC_RANGE x R); the part that shows the disc
-    ("over": at a shoulder the one on top, at a hip the torso) owns the figure in it; the limb's pixels outside the disc
-    behind its pivot (across the bone: shoulder top, outer hip) or past the disc on the body's side of the bone
-    (armpit, chest, crotch) go to the torso, within DISC_BEHIND radii. Only the limb's and the torso's pixels change
-    hands (hair over a shoulder stays the head's). discs: {k: {"c": canvas complex, "R": px, "over", "under": the part
-    continuing under the disc or None, "u": bone direction, "spine": the body's side, "limb"}}."""
-    lab = lab.copy(); N = fg.shape[0]; S = N / rig.PX; ti = order.index("torso"); lw, _ = _line_of(rgb, fg); discs = {}
+    pivot's distance to the background less the line (kept within DISC_RANGE x R); the part on top owns the figure in
+    it, the other continues under it. Hips: the thigh's pixels outside the disc behind its pivot (the outer hip) or past
+    the disc on the body's side of the bone (the crotch) go to the torso, within DISC_BEHIND radii. Shoulders:
+    _arm_border decides torso against arm; a far arm's disc reaches the silhouette (its ball's outline). Only the limb's
+    and the torso's pixels change hands (hair over a shoulder stays the head's). discs: {k: {"c": canvas complex, "R":
+    px, "over", "under": the part continuing under the disc, "u": bone direction, "spine": the body's side, "limb";
+    a shoulder's "line": the share of its torso / arm border on a drawn line}}."""
+    lab = lab.copy(); N = fg.shape[0]; S = N / rig.PX; ti = order.index("torso"); lw, line = _line_of(rgb, fg); discs = {}
     for k in _limbs(V):
         j = V["joints"][k]; p = complex(*(rig.joint(V, f"{k}.pivot") * S)); u = _unit(complex(*(rig.joint(V, f"{k}.mid") * S)) - p)
         Rj = float(j["R"]) * S; h = DISC_RANGE[1] * Rj * DISC_BEHIND + lw + 4; x0, y0, x1, y1 = _box(p, h, N)
@@ -855,18 +875,142 @@ def round_joints(V: dict, order, lab: np.ndarray, fg: np.ndarray, rgb: np.ndarra
         R = round(float(np.clip(d - lw, DISC_RANGE[0] * Rj, DISC_RANGE[1] * Rj)) / S, 1) * S   # as recorded (rig px)
         r = np.abs(P - p); disc = r <= R; q = (P - p) * np.conj(u); behind = q.real < 0
         spine = 1 if ((complex(*(rig.joint(V, "pelvis") * S)) - p) * np.conj(u)).imag > 0 else -1
-        inner = q.imag * spine > R   # past the disc on the body's side of the bone: armpit, chest, crotch (the bone cost
-                                     # gives a limb body there; turning, it would leave a hole)
-        i = order.index(f"{k}.upper"); L = lab[y0:y1, x0:x1]
-        # who shows the disc: at a shoulder the part on top (the arm's ball turns with it when it is in front); at a hip
-        # always the torso: the clothes cross the hip (briefs, belt, skirt) and their hem must not turn with the thigh.
-        # A thigh drawn over the torso then keeps out of the disc, one under it continues under the disc
-        top = max(i, ti) if k.startswith("arm") else ti; low = min(i, ti) if top == max(i, ti) else None
-        L[(L == i) & (behind | inner) & ~disc & (r < DISC_BEHIND * R)] = ti
-        L[((L == i) | (L == ti)) & disc & sub] = top
-        discs[k] = {"c": p, "R": R, "over": order[top], "under": None if low is None else order[low], "u": u, "spine": spine,
-                    "limb": f"{k}.upper"}
+        i = order.index(f"{k}.upper"); top, low = max(i, ti), min(i, ti); extra = {}
+        if k.startswith("arm"):
+            if i < ti:   # out to the silhouette less 1 px (a background pixel in the disc would turn into it as a hole),
+                # and on to the ball's own outline above and outside the pivot where that lies further out
+                out_ = bg[(((bg - p) * np.conj(u)).real < 0) & (((bg - p) * np.conj(u)).imag * spine < 0)]
+                ball = float(np.abs(out_ - p).min()) if len(out_) else R + lw
+                R = int(min(max(R + lw, ball) - 1, BALL_MAX * (R + lw)) / S * 10) / 10 * S   # rounded down (as recorded)
+            extra["line"] = _arm_border(lab, order, V, k, p, R, i < ti, rgb, fg, lw, line)
+        else:
+            inner = q.imag * spine > R   # past the disc on the body's side of the bone: the crotch (the bone cost gives
+            L = lab[y0:y1, x0:x1]        # the thigh body there; turning, it would leave a hole)
+            L[(L == i) & (behind | inner) & ~disc & (r < DISC_BEHIND * R)] = ti
+            L[((L == i) | (L == ti)) & disc & sub] = top
+        discs[k] = {"c": p, "R": R, "over": order[top], "under": order[low], "u": u, "spine": spine, "limb": f"{k}.upper", **extra}
     return lab, discs
+
+
+def _line_px(rgb, fg, box, line) -> np.ndarray:
+    """The figure's baked line pixels in box (disc_colours' test: well below the brightest pixel within LINE_NEAR px;
+    flat dark cloth or hair has no bright beside it)."""
+    from PIL import ImageFilter   # here, not at the top: the fit's code hash (fit_code) covers the imports
+    x0, y0, x1, y1 = box; H, W = fg.shape; a, b, c_, d = max(0, x0 - LINE_NEAR), max(0, y0 - LINE_NEAR), min(W, x1 + LINE_NEAR), min(H, y1 + LINE_NEAR)
+    L = rgb[b:d, a:c_].astype(int).sum(-1)
+    hi = np.asarray(Image.fromarray((L // 3).astype(np.uint8)).filter(ImageFilter.MaxFilter(2 * LINE_NEAR + 1)), int) * 3
+    dark = (L < line + LINE_DARK * (hi - line)) & (hi - L > LINE_STEP)
+    return dark[y0 - b:y1 - b, x0 - a:x1 - a] & fg[y0:y1, x0:x1]
+
+
+_NB = ((-1, -1, 2 ** 0.5), (-1, 0, 1.0), (-1, 1, 2 ** 0.5), (0, -1, 1.0), (0, 1, 1.0), (1, -1, 2 ** 0.5), (1, 0, 1.0), (1, 1, 2 ** 0.5))
+
+
+def _compete(cost: np.ndarray, ok: np.ndarray, seeds: list) -> np.ndarray:
+    """Index of the seed set that reaches each pixel first (-1: unreached): one Dijkstra from all the sets at once over
+    the pixels `ok`, 8 neighbours, a step costing its length x the mean of its two pixels' costs (numpy has no graph
+    search: heapq, about 0.1 s a shoulder)."""
+    import heapq
+    h, w = cost.shape; n = h * w; c = cost.ravel().tolist(); okf = ok.ravel().tolist()
+    dist = [float("inf")] * n; own = [-1] * n; heap = []
+    for i, s in enumerate(seeds):
+        for j in np.flatnonzero((s & ok).ravel()).tolist():
+            dist[j] = 0.0; own[j] = i; heap.append((0.0, j))
+    heapq.heapify(heap); pop, push = heapq.heappop, heapq.heappush
+    while heap:
+        d, j = pop(heap)
+        if d > dist[j]:
+            continue
+        y, x = divmod(j, w); cj = c[j]; oj = own[j]
+        for dy, dx, l in _NB:
+            yy, xx = y + dy, x + dx
+            if 0 <= yy < h and 0 <= xx < w:
+                q = yy * w + xx
+                if okf[q]:
+                    nd = d + l * 0.5 * (cj + c[q])
+                    if nd < dist[q]:
+                        dist[q] = nd; own[q] = oj; push(heap, (nd, q))
+    return np.array(own, np.int8).reshape(h, w)
+
+
+def _dilate4(m):
+    o = m.copy(); o[1:] |= m[:-1]; o[:-1] |= m[1:]; o[:, 1:] |= m[:, :-1]; o[:, :-1] |= m[:, 1:]
+    return o
+
+
+def _pieces(m: np.ndarray) -> np.ndarray:
+    """Each pixel of m: an id of its piece (4 neighbours; the smallest flat index in it), -1 off m. _main_pieces' way,
+    on one box (the whole figure's takes seconds)."""
+    H, W = m.shape; big = H * W; cur = np.where(m, np.arange(big).reshape(H, W), big)
+    while True:
+        n = cur.copy()
+        n[1:] = np.minimum(n[1:], np.where(m[:-1], cur[:-1], big)); n[:-1] = np.minimum(n[:-1], np.where(m[1:], cur[1:], big))
+        n[:, 1:] = np.minimum(n[:, 1:], np.where(m[:, :-1], cur[:, :-1], big)); n[:, :-1] = np.minimum(n[:, :-1], np.where(m[:, 1:], cur[:, 1:], big))
+        n = np.where(m, np.append(n.ravel(), big)[n], big)
+        if (n == cur).all():
+            break
+        cur = n
+    return np.where(m, cur, -1)
+
+
+def _arm_border(lab, order, V, k, p, R, far, rgb, fg, lw, line) -> float:
+    """Torso against arm k's upper arm re-decided in a box about the shoulder (lab changed in place); returns the share
+    of their border within 2 px of a drawn line. Arm seeds: the upper bone (SEED_T, on towards the pivot to the first
+    line) and the forearm; torso seeds: the spine, torso far from the arm, the figure behind the pivot outside the disc
+    (the shoulder's top past the round end is the torso's, as A11.4 had it). A border line goes to the part on top. The
+    near arm (drawn over) keeps its whole disc, the torso continues under it."""
+    N = fg.shape[0]; S = N / rig.PX; ti, ui, li = order.index("torso"), order.index(f"{k}.upper"), order.index(f"{k}.lower")
+    m = complex(*(rig.joint(V, f"{k}.mid") * S)); bl = max(abs(m - p), 1.0); u = (m - p) / bl
+    box = _box(p, BOX_K * bl, N); x0, y0, x1, y1 = box; sl = np.s_[y0:y1, x0:x1]
+    yy, xx = np.mgrid[y0:y1, x0:x1]; P = xx + 1j * yy; L = lab[sl]
+    ok = (L == ti) | (L == ui) | (L == li); dk = _line_px(rgb, fg, box, line)
+    q = (P - p) * np.conj(u); r = np.abs(P - p); off = np.abs(P - (p + np.clip(q.real / bl, 0, 1) * (m - p)))
+    t_lo = SEED_T[0]
+    for tt in np.arange(SEED_T[0], SEED_MIN, -0.01):
+        z = p + tt * (m - p); yi, xi = int(round(z.imag)) - y0, int(round(z.real)) - x0
+        if not (0 <= yi < ok.shape[0] and 0 <= xi < ok.shape[1]) or dk[yi, xi] or not ok[yi, xi]:
+            break
+        t_lo = tt
+    seed_a = ok & ~dk & (((q.real >= t_lo * bl) & (q.real <= SEED_T[1] * bl) & (np.abs(q.imag) <= SEED_W)) | (L == li))
+    nk, pv = complex(*(rig.joint(V, "neck") * S)), complex(*(rig.joint(V, "pelvis") * S))
+    ts = np.clip(((P - nk) * np.conj(pv - nk)).real / max(abs(pv - nk) ** 2, 1e-9), 0, 1)
+    spine = np.abs(P - (nk + ts * (pv - nk))) <= 2.5
+    sp = 1 if ((pv - p) * np.conj(u)).imag > 0 else -1   # the body's side of the bone
+    # behind and on the outer side only: beside the pivot on the body's side lies the armpit of an arm held out, where
+    # the drawing decides (a seed there gave the torso the arm's side of the chest's contour)
+    behind = (q.real < ARC_COS * r) & ((q.real < 0) | (q.imag * sp < 0)) & (r > R + 2)
+    seed_t = ok & ~dk & (((L == ti) & (((r >= FAR_SEED * BOX_K * bl) & (off >= OFF_BONE * R)) | spine)) | ((L != li) & behind)) & ~seed_a
+    ring = (np.abs(r - R) <= 1) & (q.real < ARC_COS * np.maximum(r, 1e-9)) & ~dk
+    own = _compete(1.0 + W_LINE * dk + W_ARC * ring, ok, [seed_a, seed_t])
+    new = L.copy(); ch = ((L == ti) | (L == ui)) & (own >= 0)
+    new[ch & (own == 0)] = ui; new[ch & (own == 1)] = ti
+    top, low = (ti, ui) if far else (ui, ti)
+    grow = new == top
+    for _ in range(lw + 1):   # the line on the border is the top part's (its contour over the other)
+        g = _dilate4(grow) & dk & (new == low) & ch
+        if not g.any():
+            break
+        new[g] = top; grow |= g
+    if far:   # the armpit (past the pivot down the bone, on the body's side): a thin torso piece left there goes to the arm
+        n_ = max(1, -(-FLAP * lw // 2)); t = new == ti; a = new == ui
+        thin = t & ~imageops.grow(imageops.erode(t, n_), n_) & ch & (q.real > 0) & (q.imag * sp > 0) & (r < DISC_BEHIND * R)
+        for _ in range(4 * n_):
+            g = _dilate4(a) & thin & ~a
+            if not g.any():
+                break
+            new[g] = ui; a |= g
+    if not far:
+        new[(r <= R) & ((new == ti) | (new == ui))] = ui
+    for a_, b_, edge in ((ui, ti, False), (ti, ui, True)):   # a stray piece goes to the part around it (a torso piece on
+        ids = _pieces(new == a_)                             # the box's edge may join the torso outside it: it stays)
+        if (ids >= 0).any():
+            n_, cnt = np.unique(ids[ids >= 0], return_counts=True); keep = {int(n_[cnt.argmax()])}
+            if edge:
+                keep |= set(np.unique(np.r_[ids[0], ids[-1], ids[:, 0], ids[:, -1]]).tolist())
+            new[(ids >= 0) & ~np.isin(ids, list(keep))] = b_
+    lab[sl] = new
+    a, b = new == ui, new == ti; border = (a & _dilate4(b)) | (b & _dilate4(a))
+    return round(float(_dilate4(_dilate4(dk))[border].mean()), 2) if border.any() else 0.0
 
 
 def _disc_mask(c: complex, R: float, N: int) -> np.ndarray:
@@ -878,15 +1022,13 @@ def round_alpha(order, lab, fg, alpha: dict, discs: dict) -> dict:
     """alpha with the lower part of each round joint whole inside its disc (on the figure, under parts drawn over it).
     A limb under the torso keeps no hidden end near its pivot outside the disc behind the pivot or on its outer side:
     its shape's round cap there is wider than the figure and would swing out past the torso's silhouette as the limb
-    turns. On the body's side it keeps it (turning out, it fills the armpit). A thigh drawn over the torso at a hip
-    the torso shows has nothing in the disc."""
+    turns. On the body's side it keeps it (turning out, it fills the armpit). The torso under a thigh or arm drawn
+    over it is whole in the disc."""
     alpha = dict(alpha); N = fg.shape[0]; yy, xx = np.ogrid[:N, :N]
     for k, dk in discs.items():
-        disc = _disc_mask(dk["c"], dk["R"], N); n = dk["under"]
-        if n is None:
-            alpha[dk["limb"]] = alpha[dk["limb"]] & ~disc
-            continue
-        lo = order.index(n); alpha[n] = alpha[n] | (disc & fg & (lab > lo))
+        # 1 px past the rim: a far arm owns rim pixels, and a turned rim pixel's source rounds to just outside the disc
+        disc = _disc_mask(dk["c"], dk["R"] + 1, N); n = dk["under"]; lo = order.index(n)
+        alpha[n] = alpha[n] | (disc & fg & (lab > lo))
         if n != "torso":
             q = (xx - dk["c"].real + 1j * (yy - dk["c"].imag)) * np.conj(dk["u"])
             out_ = (q.real < 0) | (q.imag * dk["spine"] < 0)
@@ -914,13 +1056,12 @@ def _flow(col, known, todo, steps):
 
 def disc_colours(c: Cut) -> dict:
     """{part: (mask, rgb)}: the colours a cut's parts take inside their round joints' discs instead of the figure's.
-    At a shoulder the part on top loses the figure's baked line inside the disc (armpit crease, shoulder line, the
-    arm's contour), filled from its own pixels around: on the arm they would ride along and stick out as it swings
-    far, on the torso they would stay where the arm was and cross it once it turns. A hip's disc is the torso's and
-    keeps its lines: there they are the clothes' hem (the briefs' leg opening), which doesn't move. The silhouette's
-    outer line is outside the disc. The part under it gets its
-    own colours continued over its hidden part of the disc (a thigh under the torso stays thigh, never the briefs' or
-    a skin tint)."""
+    An arm drawn over the torso loses the figure's baked line inside its disc (armpit crease, shoulder line), filled
+    from its own pixels around: they would ride along and stick out as it swings far. Under a far arm's disc the
+    torso keeps its lines: they are its contour over the arm (_arm_border). A hip's disc keeps its lines: there they are
+    the clothes' hem, art the thigh on top carries. The silhouette's outer line is outside the disc. The part under it
+    gets its own colours continued over its hidden part of the disc (a thigh under the torso stays thigh, the torso
+    under a thigh carries its briefs on in its own colours, never a skin tint)."""
     from PIL import ImageFilter   # here, not at the top: the fit's code hash (fit_code) covers the imports
     discs = c.V.get("discs") or {}; N = c.fg.shape[0]; S = N / rig.PX; out = {}
     if not discs:
@@ -931,7 +1072,7 @@ def disc_colours(c: Cut) -> dict:
         yy, xx = np.ogrid[y0:y1, x0:x1]; disc = (xx - p.real) ** 2 + (yy - p.imag) ** 2 <= R * R
         L = lum[sl]; hi = np.asarray(Image.fromarray((L // 3).astype(np.uint8)).filter(ImageFilter.MaxFilter(2 * LINE_NEAR + 1)), int) * 3
         dark = (L < line + LINE_DARK * (hi - line)) & (hi - L > LINE_STEP)
-        for n, todo in ((dk["over"], disc & c.own[dk["over"]][sl] & dark & inner[sl] & k.startswith("arm")),
+        for n, todo in ((dk["over"], disc & c.own[dk["over"]][sl] & dark & inner[sl] & (k.startswith("arm") and dk["over"] != "torso")),
                         (dk["under"], disc & c.alpha[dk["under"]][sl] & ~c.own[dk["under"]][sl] if dk["under"] else None)):
             if todo is None or not todo.any():
                 continue
@@ -968,7 +1109,7 @@ def cut_view(spec: dict, view: str, img: Image.Image, height: float = 1.0, joint
     own, alpha = parts_from(order, shapes, lab)
     alpha = round_alpha(order, lab, fg, alpha, discs)
     V["discs"] = {k: {"c": [round(d["c"].real / S, 1), round(d["c"].imag / S, 1)], "R": round(d["R"] / S, 1),
-                      "over": d["over"], "under": d["under"]} for k, d in discs.items()}
+                      "over": d["over"], "under": d["under"], **({"line": d["line"]} if "line" in d else {})} for k, d in discs.items()}
     return Cut(view, V, rgb, fg, shapes, own, alpha, fits, scores, fit_fg, extras)
 
 
@@ -1191,6 +1332,7 @@ def posed(c: Cut, spec: dict, phase: float = 0.25, clip: str = "walk") -> Image.
     """One frame of the walk (rig px, on the previews' grey) from a cut's parts before FLUX with flat caps
     (flat_parts), for the joint check: a moved joint shows where the part now bends."""
     one = copy.deepcopy(spec); one["views"] = {c.view: c.V}; order = c.V["order"]
+    one["from"] = {**(one.get("from") or {}), "fitted": True}   # as the cut build will move: no outward shoulder shift
     parts = rig.pivots(one, c.view, flat_parts(c))
     B2, pieces = pt.rig_from(pt.rig_from_spec(one, c.view), parts); B2["rigid"] = (pieces, order)
     return pp.on_bg(pp.render(B2, c.view, phase, clip))
