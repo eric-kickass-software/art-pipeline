@@ -484,6 +484,46 @@ def run_weapons(build, meta, out):
     return dict(variant=var, blender_s=round(secs, 1), **nums)
 
 
+# ----------------------------------------------------------------------------- part 4: one FLUX pass
+LOOK4 = {"human.male": ("semichibi", "fair-skinned human")}
+
+
+def run_flux(builds, meta, out, denoise=0.45):
+    """flux.png: per build (front, rest pose, relaxed generic hands in the skin levels) own | generic | generic + FLUX
+    (hand_proto.flux_route at `denoise`, one image per build: the far and near hand tiled, each twice)."""
+    for k, v in LOOK4.items():
+        hp.LOOK.setdefault(k, v)
+    (out / "raw").mkdir(parents=True, exist_ok=True)
+    rows = []
+    for build in builds:
+        B = hp.load(build, CIDS.get(build))
+        var, _ = pick_variant(B, meta)
+        G = generic_hands(B, cache_dir() / "mpfb" / var)
+        v = "front"; order = B["spec"]["views"][v]["order"]
+        own = own_parts(B, v); gen = dict(own); gen.update(G[v]["hands"])
+        comp = lambda P: np.asarray(rig.compose({n: (P[n], None, None) for n in order}, order))
+        cg = comp(gen)
+        centres, alpha = {}, {}
+        for arm, a in (("armA", "far"), ("armB", "near")):
+            m = G[v]["info"][arm]["m"]
+            centres[a] = np.array(m["end"]) + np.array(m["t"]) * m["own_l"] * 0.45
+            for p in hp.POSES:
+                alpha[(p, a)] = G[v]["hands"][f"{arm}.hand"][..., 3]
+        res, raw_out, init, mk = hp.flux_route(B, v, {p: cg for p in hp.POSES}, alpha, centres, denoise,
+                                               cache=out / "raw" / f"{build}_flux4_{denoise:.2f}.png")
+        raw_out.save(out / "raw" / f"{build}_flux4_{denoise:.2f}.png")
+        cells = []
+        for a in ("far", "near"):
+            for src, lab in ((comp(own), "own"), (cg, "generic, skin levels"), (res["relaxed"], f"+ FLUX {denoise}")):
+                cells.append(hp._label(_zoom_pad(src, centres[a], 70, 280), f"{build} {a}: {lab}"))
+        rows.append(hp._grid(cells, 6))
+    w = max(r.width for r in rows)
+    sh = Image.new("RGB", (w, sum(r.height for r in rows)), (250, 250, 250)); y = 0
+    for r in rows:
+        sh.paste(r, (0, y)); y += r.height
+    imageops.save(sh, out / "flux.png")
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser()
     ap.add_argument("--builds", nargs="*", default=list(CIDS))
@@ -501,6 +541,8 @@ def main(argv=None):
             nums.setdefault(b, {})["walk"] = n
         if "weapons" in a.stages:
             nums.setdefault(b, {})["weapons"] = run_weapons(b, meta, out)
+    if "flux" in a.stages:
+        run_flux(a.builds, meta, out)
     p.write_text(json.dumps(nums, indent=1))
 
 
