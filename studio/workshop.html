@@ -34,15 +34,14 @@
     <p class="hint"><b>Male and female:</b> each has a <b>figure</b> (front, then back), drawn freely in the shared style with the
       race's own body shape. Approve them here or side by side in the <b>Lineup</b> tab, then <b>cut</b> the approved pair into the
       puppet: the rig is fitted to the figure, so nothing is forced into the Template's shape.</p>
-    <p class="hint">A race has three builds: <b>unisex</b>, <b>male</b> and <b>female</b>. Each row has its <b>body text</b> and the
-      <b>Paint</b> step, which paints the Template's parts as that build; the unisex row also has the A-pose <b>mannequin</b>, the reference
-      art the Template is measured from. Every prompt is next to the button it drives; the wording shared by all races is in
+    <p class="hint">Each row has the gender's <b>body</b> and <b>clothes</b>, its figure, the <b>cut</b> and the build's <b>puppets</b>
+      (approve one for the game). Every prompt is next to the button it drives; the wording shared by all races is in
       <b>Shared prompts</b>. Specs: <code>specs/races.json</code>, <code>specs/paint.json</code>.</p>
     <div class="card"><div class="row"><label>Race</label><select id="raceSel" style="max-width:220px"></select><button id="raceNew">New race</button>
       <label>Candidates</label><input id="raceN" type="number" value="4" min="1" max="8" style="max-width:70px">
       <label>Seed</label><input id="raceSeed" type="number" value="1" style="max-width:90px"></div>
       <div class="row"><label>Traits</label><textarea id="raceTraits" rows="1" style="flex:1" placeholder="short tags: elf, long pointed ears"></textarea></div>
-      <div class="row"><label>Description</label><textarea id="raceDesc" rows="2" style="flex:1" placeholder="free text about the race's look (face, build, skin features); used by the unisex and male/female steps"></textarea></div>
+      <div class="row"><label>Description</label><textarea id="raceDesc" rows="2" style="flex:1" placeholder="free text about the race's look (face, build, skin features); used by every figure and the cut"></textarea></div>
       <div class="row"><label>Starts from</label><select id="raceFrom" style="max-width:160px"></select>
         <span class="hint">another race's approved unisex, edited (shared proportions)</span></div>
       <div class="row" id="raceFromRow"><label>Edit</label><textarea id="raceFromEdit" rows="2" style="flex:1"></textarea></div>
@@ -50,29 +49,26 @@
         <span class="hint">1 = the Template figure's height; a dwarf might be 0.8. Sets how tall the race stands in the Lineup and how big its puppet is cut.</span></div>
       <div class="row"><button class="primary" id="raceSave">Save race</button><span class="hint" id="raceStatus"></span></div>
       <div class="row"><label>Skin tones</label><div id="raceRampList" class="chips" style="flex:1"></div><button id="raceRamps">Edit in Ramps →</button></div></div>
-    <details class="card" id="racePrompts"><summary><b>Shared prompts</b> <span class="hint">(every race and gender: style descriptors, mannequin pose, paint wording; each gender's body text is in its row below)</span></summary>
+    <details class="card" id="racePrompts"><summary><b>Shared prompts</b> <span class="hint">(every race and gender: style descriptors, the figures' pose, the cut's wording; each gender's body and clothes are in its row below)</span></summary>
       <h2>Style descriptors</h2>
       <div class="hint">Every generation starts from these groups (in this order). No negative prompts (the model runs at CFG 1): describe what you want.</div>
       <div id="groups" class="grid2"></div>
       <div class="row"><button class="primary" id="saveStyle">Save style descriptors</button><span class="hint" id="styleStatus"></span></div>
-      <h2>Mannequins</h2>
+      <h2>Figures</h2>
       <div class="row"><label style="min-width:120px">Pose</label><textarea id="rpPose" rows="2" style="flex:1"></textarea></div>
+      <div class="hint">Every figure front, in any look (a back follows its approved front).</div>
       <div class="row"><label style="min-width:120px">Base body</label><textarea id="rpBody" rows="2" style="flex:1"></textarea></div>
       <div class="row"><label style="min-width:120px">Style groups</label><span id="rpGroups" class="chips"></span>
-        <span class="hint">used by the unisex mannequin; medium/world add adventurer gear, so they're off by default</span></div>
-      <div class="row"><button class="primary" id="rpSave">Save mannequin prompts</button><span class="hint" id="rpStatus"></span></div>
-      <h2>Paint</h2>
-      <div class="hint">{body} = race traits + description + the gender's body text + its paint face &amp; body words; {clothes} = the gender's paint clothes. Spec: <code>specs/paint.json</code>.</div>
+        <span class="hint">medium/world add adventurer gear, so they're off by default</span></div>
+      <div class="hint">Base body and style groups: figures made without a look (a look brings its own style words).</div>
+      <div class="row"><button class="primary" id="rpSave">Save figure prompts</button><span class="hint" id="rpStatus"></span></div>
+      <h2>Cut: hidden ends</h2>
+      <div class="hint">The cut paints the joint ends the figure hides, and a blank face when "blank face" is on. {body} = race traits + description + the gender's body + its hidden-ends words; {clothes} = the gender's clothes; {race} = traits + description. Spec: <code>specs/paint.json</code>.</div>
       <div class="row"><label style="min-width:120px">Style groups</label><span id="ppGroups" class="chips"></span></div>
-      <div class="row"><label style="min-width:120px">Face guide</label><select id="ppFaceGuide" style="max-width:260px">
-        <option value="keyed">keyed (painted face, magenta irises; harvested into the Face tab)</option>
-        <option value="marks">marks (painted face, irises not keyed)</option><option value="faint">faint (faceless head; faces from the Face tab's pass)</option></select></div>
-      <div class="row"><label style="min-width:120px">Figure, front</label><textarea id="ppFigFront" rows="3" style="flex:1"></textarea></div>
-      <div class="row"><label style="min-width:120px">Figure, back</label><textarea id="ppFigBack" rows="3" style="flex:1"></textarea></div>
-      <div class="row"><label style="min-width:120px">Back reference</label><textarea id="ppBackRef" rows="1" style="flex:1"></textarea></div>
-      <div class="row"><label style="min-width:120px">Completion, front</label><textarea id="ppCmpFront" rows="3" style="flex:1"></textarea></div>
-      <div class="row"><label style="min-width:120px">Completion, back</label><textarea id="ppCmpBack" rows="3" style="flex:1"></textarea></div>
-      <div class="row"><button class="primary" id="ppSave">Save paint wording</button><span class="hint" id="ppStatus"></span></div>
+      <div class="row"><label style="min-width:120px">Hidden ends, front</label><textarea id="ppCmpFront" rows="3" style="flex:1"></textarea></div>
+      <div class="row"><label style="min-width:120px">Hidden ends, back</label><textarea id="ppCmpBack" rows="3" style="flex:1"></textarea></div>
+      <div class="row"><label style="min-width:120px">Blank face</label><textarea id="ppBlank" rows="2" style="flex:1"></textarea></div>
+      <div class="row"><button class="primary" id="ppSave">Save cut wording</button><span class="hint" id="ppStatus"></span></div>
     </details>
     <div id="raceGrid"></div>
     <div id="jc" class="jc" hidden></div><!-- the joint check (js/workshop/joints.js fills it) -->
