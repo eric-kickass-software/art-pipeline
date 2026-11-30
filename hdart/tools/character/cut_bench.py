@@ -1,7 +1,8 @@
 """Cut bench: a before/after sheet of the puppet cut's fit and labels, on the CPU (never ComfyUI, never `puppet_cut.cut`).
 
 `bench()` runs `puppet_cut.cut_view` on the approved figures of builds (or one image) and writes, per build, one sheet
-PNG (per view: the figure, the cut overlay, the overlay with the landmarks, the parts put back together) plus
+PNG (per view: the figure, the cut overlay with the round joints' discs, the overlay with the landmarks, the parts put
+back together, a posed walk frame and an arm raise from the parts with flat caps) plus
 `scores.json`. Where Eric saved joints for the figure (the joint check), `joint_check` says how far each fitted joint is
 from his, per view. Reads the data (`HD_DATA`), writes only into `out`. CLI: `hdart cut-bench`."""
 import datetime
@@ -126,26 +127,63 @@ def joint_check(V: dict, joints: dict) -> dict:
     return {"px": d, "mean": round(float(np.mean(list(d.values()))), 1), "max": d[worst], "worst": worst}
 
 
+def _discs(im: Image.Image, V: dict) -> Image.Image:
+    """The round joints' discs (V["discs"], rig px) drawn on a canvas-size image."""
+    d = ImageDraw.Draw(im)
+    for dk in (V.get("discs") or {}).values():
+        x, y, R = dk["c"][0] * rig.S, dk["c"][1] * rig.S, dk["R"] * rig.S
+        d.ellipse([x - R, y - R, x + R, y + R], outline=(255, 0, 255), width=2)
+    return im
+
+
+def raised(c: pc.Cut, spec: dict, deg: float = 70) -> Image.Image:
+    """A frame with both arms turned `deg` outward about their shoulders from the walk's hang (rig px, the previews'
+    grey), from the parts before FLUX (puppet_cut.flat_parts): what a raised arm does to the shoulder."""
+    import copy, math
+    from hdart.tools.character import puppet as pp
+    one = copy.deepcopy(spec); one["views"] = {c.view: c.V}; order = c.V["order"]
+    B, pieces = pt.rig_from(pt.rig_from_spec(one, c.view), rig.pivots(one, c.view, pc.flat_parts(c)))
+    T, _ = pp.pose(B, c.view, 0.0, "idle"); T = dict(T)
+    for k in ("armA", "armB"):
+        sh0, sh, th = T[f"{k}.upper"]; d = -math.radians(deg) * (1 if sh0[0] > B["J"]["pelvis"][0] else -1)
+        Rm = np.array([[math.cos(d), -math.sin(d)], [math.sin(d), math.cos(d)]]); T[f"{k}.upper"] = (sh0, sh, th + d)
+        for seg in ("lower", "hand"):
+            p0, p1, t2 = T[f"{k}.{seg}"]; T[f"{k}.{seg}"] = (p0, sh + Rm @ (p1 - sh), t2 + d)
+    canvas = np.zeros((pp.PX, pp.PX, 4), np.uint8)
+    for n in order:
+        p0, p1, th = T[n]; pp.draw_rigid(canvas, pieces[n][0], p0, p1, th)
+    return pp.on_bg(canvas)
+
+
+def _posed_tile(c: pc.Cut, spec: dict, box) -> Image.Image:
+    """The walk's widest frame and an arm raise side by side, cropped to the figure: the round joints at work."""
+    b = tuple(int(v / rig.S) for v in box); a, r = pc.posed(c, spec, 0.0).convert("RGB").crop(b), raised(c, spec).convert("RGB").crop(b)
+    im = Image.new("RGB", (a.width + r.width, max(a.height, r.height)), "white"); im.paste(a, (0, 0)); im.paste(r, (a.width, 0))
+    return _tile(im, (0, 0, im.width, im.height), "posed (CPU): walk, arms raised 70 deg")
+
+
 def bench_view(spec: dict, view: str, img: Image.Image, height: float = 1.0, label: str = "", saved: dict | None = None) -> tuple:
     """(tiles, scores dict) of one view: CPU only. `saved`: Eric's joints for this figure (puppet_cut.saved_joints):
     the fit is scored against them too (joint_check)."""
     t = time.time(); c = pc.cut_view(spec, view, img, height); secs = time.time() - t
-    lm = _landmarks(c.body if c.body is not None else c.fg); ov = pc.overlay(c)   # as the fit saw the figure
+    lm = _landmarks(c.body if c.body is not None else c.fg); ov = _discs(pc.overlay(c), c.V)   # as the fit saw the figure
     out = c.extras.get("left_out", 0)
     ys, xs = np.nonzero(c.fg); pad = 20
     box = (max(0, xs.min() - pad), max(0, ys.min() - pad), xs.max() + pad, ys.max() + pad)
     low = {n: s for n, s in c.scores.items() if s < pc.FLAG}
-    jm = pc.joint_miss(c)   # shoulders left out of the worst: their border is round, not a line
-    miss = {j: v for j, v in jm.items() if v is not None and not (j.startswith("arm") and j.endswith(".pivot"))}
+    jm = pc.joint_miss(c)   # shoulders and hips left out of the worst: their border is a disc's rim, not a line
+    miss = {j: v for j, v in jm.items() if v is not None and not j.endswith(".pivot")}
     worst = max(miss, key=miss.get) if miss else None
     tiles = [_tile(Image.fromarray(c.rgb), box, f"{label} {view}: figure"),
              _tile(ov, box, f"cut (low: {', '.join(low) or 'none'})" + (f", hair left out of the fit: {out} px" if out else "")),
              _tile(_draw_landmarks(ov, lm), box, "neck blue, crotch/spine red, ankle green, armpit pink, shoulder orange, hip cyan"),
              _tile(_rebuilt(c), box, f"rebuilt (red = lost {pc.rebuilt_error(c):.3f})"
-                   + (f", border off joint: {worst} {miss[worst]:.0f} px" if worst else ""))]
+                   + (f", border off joint: {worst} {miss[worst]:.0f} px" if worst else "")),
+             _posed_tile(c, spec, box)]
     scores = {"scores": c.scores, "low": low, "rebuilt_error": round(pc.rebuilt_error(c), 4), "joint_miss": jm,
               "landmarks": lm, "rig": rig_check(c, lm),
               "rig_from": getattr(c.fits["torso"], "how", {}),   # per torso joint: measured, (top) mirrored or fit
+              "discs": c.V.get("discs"),   # the round joints (rig px): centre, radius, the part on top and under
               "joints": {k: [round(float(v), 1) for v in rig.joint(c.V, k) * rig.S]
                          for k in ["neck", "pelvis", "crotch"] + [f"{l}.pivot" for l in sorted({n.split(".")[0] for n in c.V["limbs"]})]},
               "figure_check": {k: v for k, v in c.extras.items() if k != "blobs"},
@@ -157,7 +195,7 @@ def bench_view(spec: dict, view: str, img: Image.Image, height: float = 1.0, lab
 
 
 def _sheet(rows: list) -> Image.Image:
-    sheet = Image.new("RGB", (4 * TILE, len(rows) * (TILE + 18)), "white")
+    sheet = Image.new("RGB", (max(len(r) for r in rows) * TILE, len(rows) * (TILE + 18)), "white")
     for r, tiles in enumerate(rows):
         for i, t in enumerate(tiles):
             sheet.paste(t, (i * TILE, r * (TILE + 18)))

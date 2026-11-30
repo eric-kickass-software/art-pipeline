@@ -28,6 +28,11 @@ for s in sc["rig"]["shoulders"]:
 assert set(sc["rig_from"]) >= {"neck", "crotch", "armA.pivot", "legB.pivot"}, sc["rig_from"]
 assert not (tmp / "data").exists() or not any((tmp / "data").iterdir()), "wrote outside out"
 assert "joint_check" not in sc   # no joints saved for a loose figure
+# the round joints (A11.4): a disc per shoulder and hip, centred on its pivot; the sheet has the posed tile (5 a row)
+assert set(sc["discs"]) == {"armA", "armB", "legA", "legB"} and all(d["R"] > 4 for d in sc["discs"].values()), sc["discs"]
+assert all(abs(sc["discs"][k]["c"][0] * 2 - sc["joints"][f"{k}.pivot"][0]) < 1 for k in sc["discs"])
+from PIL import Image
+assert Image.open(r["sheets"]["elf_female_front"]).width == 5 * cut_bench.TILE
 
 # the fit against Eric's joints (the joint check): canvas px per joint, the mean and the worst
 from hdart.tools.character import puppet_template as pt

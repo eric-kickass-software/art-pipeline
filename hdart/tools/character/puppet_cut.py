@@ -811,6 +811,137 @@ def parts_from(order, shapes: dict, lab: np.ndarray) -> tuple:
     return own, alpha
 
 
+# Round joints. A limb turns about its pivot as a flat piece, so at a root joint (shoulder, hip) both parts are cut
+# round about it: a disc centred on the pivot, as wide as the figure is there (inside its outline). Inside a shoulder's
+# disc whichever of arm and torso is drawn on top (the view's `order`) shows the art, the other continues whole under
+# it; a hip's disc is always the torso's (the clothes cross it), a thigh under the torso continues under it, one drawn
+# over keeps out of it. A disc turned about its centre is the same disc, and the limb's pixels outside it stay outside
+# it, so turning the limb neither opens a gap nor swings a corner out. The
+# discs are recorded in the view (V["discs"], rig px) and recomputed on every cut from the joints, so a nudged pivot
+# (with_joints) takes its disc along and a kept proposal stays good (the fit doesn't change).
+DISC_RANGE = (0.5, 1.6)   # a disc's radius against the joint's R, when the figure's width there can't be read
+DISC_BEHIND = 2.5         # how far (in disc radii) a limb's pixels behind its pivot go to the torso
+LINE_DARK = 0.45          # a baked line pixel: below this share of the way from the line's brightness to the brightest
+                          # pixel within LINE_NEAR px (flat dark cloth or hair is not a line: it has no bright beside it)
+LINE_NEAR = 4
+LINE_STEP = 60            # ... and at least this much darker (sum of rgb) than that brightest pixel
+
+
+def _box(p, r, N):
+    return max(0, int(p.real - r)), max(0, int(p.imag - r)), min(N, int(p.real + r) + 2), min(N, int(p.imag + r) + 2)
+
+
+def _line_of(rgb, fg) -> tuple:
+    """(width px, brightness) of the figure's baked line: line_width on its silhouette, the median of that ring."""
+    px = rgb[fg].astype(int); med = np.median(px[px.sum(1) > 300], 0) if (px.sum(1) > 300).any() else np.array([200] * 3)
+    lw = max(1, ppt.line_width(fg, rgb, med)); ring = fg & ~imageops.erode_cross(fg, lw)
+    return lw, float(np.median(rgb[ring].astype(int).sum(1))) if ring.any() else 90.0
+
+
+def round_joints(V: dict, order, lab: np.ndarray, fg: np.ndarray, rgb: np.ndarray) -> tuple:
+    """(lab, discs) with the shoulders and hips cut round (see above). Per root joint k: the disc's radius is the
+    pivot's distance to the background less the line (kept within DISC_RANGE x R); the part that shows the disc
+    ("over": at a shoulder the one on top, at a hip the torso) owns the figure in it; the limb's pixels outside the disc
+    behind its pivot (across the bone: shoulder top, outer hip) or past the disc on the body's side of the bone
+    (armpit, chest, crotch) go to the torso, within DISC_BEHIND radii. Only the limb's and the torso's pixels change
+    hands (hair over a shoulder stays the head's). discs: {k: {"c": canvas complex, "R": px, "over", "under": the part
+    continuing under the disc or None, "u": bone direction, "spine": the body's side, "limb"}}."""
+    lab = lab.copy(); N = fg.shape[0]; S = N / rig.PX; ti = order.index("torso"); lw, _ = _line_of(rgb, fg); discs = {}
+    for k in _limbs(V):
+        j = V["joints"][k]; p = complex(*(rig.joint(V, f"{k}.pivot") * S)); u = _unit(complex(*(rig.joint(V, f"{k}.mid") * S)) - p)
+        Rj = float(j["R"]) * S; h = DISC_RANGE[1] * Rj * DISC_BEHIND + lw + 4; x0, y0, x1, y1 = _box(p, h, N)
+        sub = fg[y0:y1, x0:x1]; yy, xx = np.mgrid[y0:y1, x0:x1]; P = xx + 1j * yy
+        bg = P[~sub]; d = float(np.abs(bg - p).min()) if len(bg) else h
+        R = round(float(np.clip(d - lw, DISC_RANGE[0] * Rj, DISC_RANGE[1] * Rj)) / S, 1) * S   # as recorded (rig px)
+        r = np.abs(P - p); disc = r <= R; q = (P - p) * np.conj(u); behind = q.real < 0
+        spine = 1 if ((complex(*(rig.joint(V, "pelvis") * S)) - p) * np.conj(u)).imag > 0 else -1
+        inner = q.imag * spine > R   # past the disc on the body's side of the bone: armpit, chest, crotch (the bone cost
+                                     # gives a limb body there; turning, it would leave a hole)
+        i = order.index(f"{k}.upper"); L = lab[y0:y1, x0:x1]
+        # who shows the disc: at a shoulder the part on top (the arm's ball turns with it when it is in front); at a hip
+        # always the torso: the clothes cross the hip (briefs, belt, skirt) and their hem must not turn with the thigh.
+        # A thigh drawn over the torso then keeps out of the disc, one under it continues under the disc
+        top = max(i, ti) if k.startswith("arm") else ti; low = min(i, ti) if top == max(i, ti) else None
+        L[(L == i) & (behind | inner) & ~disc & (r < DISC_BEHIND * R)] = ti
+        L[((L == i) | (L == ti)) & disc & sub] = top
+        discs[k] = {"c": p, "R": R, "over": order[top], "under": None if low is None else order[low], "u": u, "spine": spine,
+                    "limb": f"{k}.upper"}
+    return lab, discs
+
+
+def _disc_mask(c: complex, R: float, N: int) -> np.ndarray:
+    yy, xx = np.ogrid[:N, :N]
+    return (xx - c.real) ** 2 + (yy - c.imag) ** 2 <= R * R
+
+
+def round_alpha(order, lab, fg, alpha: dict, discs: dict) -> dict:
+    """alpha with the lower part of each round joint whole inside its disc (on the figure, under parts drawn over it).
+    A limb under the torso keeps no hidden end near its pivot outside the disc behind the pivot or on its outer side:
+    its shape's round cap there is wider than the figure and would swing out past the torso's silhouette as the limb
+    turns. On the body's side it keeps it (turning out, it fills the armpit). A thigh drawn over the torso at a hip
+    the torso shows has nothing in the disc."""
+    alpha = dict(alpha); N = fg.shape[0]; yy, xx = np.ogrid[:N, :N]
+    for k, dk in discs.items():
+        disc = _disc_mask(dk["c"], dk["R"], N); n = dk["under"]
+        if n is None:
+            alpha[dk["limb"]] = alpha[dk["limb"]] & ~disc
+            continue
+        lo = order.index(n); alpha[n] = alpha[n] | (disc & fg & (lab > lo))
+        if n != "torso":
+            q = (xx - dk["c"].real + 1j * (yy - dk["c"].imag)) * np.conj(dk["u"])
+            out_ = (q.real < 0) | (q.imag * dk["spine"] < 0)
+            alpha[n] = alpha[n] & ~(_disc_mask(dk["c"], DISC_BEHIND * dk["R"], N) & ~disc & (lab != lo) & out_)
+    return alpha
+
+
+def _flow(col, known, todo, steps):
+    """col (float rgb) with `todo` filled from `known` outward (the mean of the known 8 neighbours, step by step);
+    what is still unreached takes the known pixels' median."""
+    known = known.copy(); col = col.copy()
+    for _ in range(steps):
+        t = todo & ~known
+        if not t.any():
+            break
+        acc = np.zeros_like(col); cnt = np.zeros(known.shape)
+        for dy, dx in ((0, 1), (0, -1), (1, 0), (-1, 0), (1, 1), (-1, -1), (1, -1), (-1, 1)):
+            kk = np.roll(known, (dy, dx), (0, 1)); cc = np.roll(col, (dy, dx), (0, 1)); acc[kk] += cc[kk]; cnt[kk] += 1
+        take = t & (cnt > 0); col[take] = acc[take] / cnt[take][:, None]; known |= take
+    left = todo & ~known
+    if left.any():
+        col[left] = np.median(col[known], 0) if known.any() else 200.0
+    return col
+
+
+def disc_colours(c: Cut) -> dict:
+    """{part: (mask, rgb)}: the colours a cut's parts take inside their round joints' discs instead of the figure's.
+    At a shoulder the part on top loses the figure's baked line inside the disc (armpit crease, shoulder line, the
+    arm's contour), filled from its own pixels around: on the arm they would ride along and stick out as it swings
+    far, on the torso they would stay where the arm was and cross it once it turns. A hip's disc is the torso's and
+    keeps its lines: there they are the clothes' hem (the briefs' leg opening), which doesn't move. The silhouette's
+    outer line is outside the disc. The part under it gets its
+    own colours continued over its hidden part of the disc (a thigh under the torso stays thigh, never the briefs' or
+    a skin tint)."""
+    from PIL import ImageFilter   # here, not at the top: the fit's code hash (fit_code) covers the imports
+    discs = c.V.get("discs") or {}; N = c.fg.shape[0]; S = N / rig.PX; out = {}
+    if not discs:
+        return out
+    lw, line = _line_of(c.rgb, c.fg); inner = imageops.erode_cross(c.fg, lw + 1); lum = c.rgb.astype(int).sum(-1)
+    for k, dk in discs.items():
+        p = complex(*dk["c"]) * S; R = dk["R"] * S; x0, y0, x1, y1 = _box(p, R + 3 * LINE_NEAR + 4, N); sl = np.s_[y0:y1, x0:x1]
+        yy, xx = np.ogrid[y0:y1, x0:x1]; disc = (xx - p.real) ** 2 + (yy - p.imag) ** 2 <= R * R
+        L = lum[sl]; hi = np.asarray(Image.fromarray((L // 3).astype(np.uint8)).filter(ImageFilter.MaxFilter(2 * LINE_NEAR + 1)), int) * 3
+        dark = (L < line + LINE_DARK * (hi - line)) & (hi - L > LINE_STEP)
+        for n, todo in ((dk["over"], disc & c.own[dk["over"]][sl] & dark & inner[sl] & k.startswith("arm")),
+                        (dk["under"], disc & c.alpha[dk["under"]][sl] & ~c.own[dk["under"]][sl] if dk["under"] else None)):
+            if todo is None or not todo.any():
+                continue
+            known = c.own[n][sl] & ~dark & inner[sl] & ~todo   # not the outline nor its fade to white
+            col = _flow(c.rgb[sl].astype(float), known, todo, int(2 * R) + 4)
+            m, rgb_ = out.get(n, (np.zeros((N, N), bool), c.rgb.copy()))
+            m[sl] |= todo; rgb_[sl][todo] = np.clip(col[todo], 0, 255).astype(np.uint8); out[n] = (m, rgb_)
+    return out
+
+
 def cut_view(spec: dict, view: str, img: Image.Image, height: float = 1.0, joints: dict | None = None,
              proposal: dict | None = None, flat: bool = False) -> Cut:
     """Fit and cut one view of a figure (CPU only). `spec` is the base template. With a `proposal` (a fit kept by
@@ -830,10 +961,14 @@ def cut_view(spec: dict, view: str, img: Image.Image, height: float = 1.0, joint
     else:   # the fit's scores and figure check stay the proposal's: they say how the fit went, not the nudge
         V = copy.deepcopy(proposal["V"]) if joints is None else with_joints(proposal["V"], joints)
         fits, scores, extras, fit_fg = {}, dict(proposal["scores"]), dict(proposal["extras"]), proposal.get("body")
+    V.pop("discs", None)   # the discs follow the joints: made again on every cut
     one = copy.deepcopy(spec); one["views"] = {view: V}
     shapes = render(one, view, S)
-    lab = labels(order, shapes, fg, V)
+    lab, discs = round_joints(V, order, labels(order, shapes, fg, V), fg, rgb)
     own, alpha = parts_from(order, shapes, lab)
+    alpha = round_alpha(order, lab, fg, alpha, discs)
+    V["discs"] = {k: {"c": [round(d["c"].real / S, 1), round(d["c"].imag / S, 1)], "R": round(d["R"] / S, 1),
+                      "over": d["over"], "under": d["under"]} for k, d in discs.items()}
     return Cut(view, V, rgb, fg, shapes, own, alpha, fits, scores, fit_fg, extras)
 
 
@@ -854,7 +989,8 @@ def seams(V: dict) -> list:
 
 def joint_miss(cut: Cut) -> dict:
     """{joint: canvas px}: how far each joint is from the border its two parts share (0 = the border runs through it,
-    None = they don't touch). Shoulders are listed too, though their border is not a line (round joints)."""
+    None = they don't touch). Shoulders and hips are listed too, though their border is a joint disc's rim (round
+    joints: about the disc's radius off)."""
     out = {}
     for j, a, b in seams(cut.V):
         n = cut.own[b]; e = cut.own[a] & (np.roll(n, 1, 0) | np.roll(n, -1, 0) | np.roll(n, 1, 1) | np.roll(n, -1, 1))
@@ -1006,14 +1142,18 @@ def with_joints(V: dict, joints: dict) -> dict:
     return out
 
 
-def inits_of(c: Cut) -> dict:
+def inits_of(c: Cut, dc: dict | None = None) -> dict:
     """{part: RGBA} a cut's parts before FLUX: the figure's own pixels, the hidden end in the part's own colour (the
-    shape's shading, tinted from the pixels beside it): what the hidden-ends pass starts from."""
-    ramp = fc.figure_tint(c.rgb, c.fg); out = {}
+    shape's shading, tinted from the pixels beside it): what the hidden-ends pass starts from. Inside the round
+    joints' discs the disc colours (`dc`: disc_colours(c), made when not given)."""
+    ramp = fc.figure_tint(c.rgb, c.fg); out = {}; dc = disc_colours(c) if dc is None else dc
     for n in c.V["order"]:
         sh = c.shapes[n][0].copy(); sh[..., 3] = 255
         ini = ppt.tinted(sh, part_tint(c.rgb, c.own[n], c.alpha[n] & ~c.own[n], ramp))
-        ini[..., 3] = np.where(c.alpha[n], 255, 0).astype(np.uint8); ini[c.own[n], :3] = c.rgb[c.own[n]]; out[n] = ini
+        ini[..., 3] = np.where(c.alpha[n], 255, 0).astype(np.uint8); ini[c.own[n], :3] = c.rgb[c.own[n]]
+        if n in dc:
+            ini[dc[n][0], :3] = dc[n][1][dc[n][0]]
+        out[n] = ini
     return out
 
 
@@ -1034,12 +1174,16 @@ def flat_shapes(spec: dict, view: str, s: int = rig.S) -> dict:
 
 def flat_parts(c: Cut) -> dict:
     """{part: RGBA}: the figure's own pixels, the hidden end one flat colour (the median of the part's own, outline
-    left out). A quick stand-in for inits_of (whose tint reads around each end: seconds a part)."""
-    out = {}
+    left out), the round joints' discs as in inits_of. A quick stand-in for inits_of (whose tint reads around each
+    end: seconds a part)."""
+    out = {}; dc = disc_colours(c)
     for n in c.V["order"]:
         px = c.rgb[c.own[n]].astype(int); px = px[px.sum(1) > 300]
         im = np.zeros(c.rgb.shape[:2] + (4,), np.uint8); im[c.alpha[n]] = tuple(np.median(px, 0).astype(int)) + (255,) if len(px) else (200, 200, 200, 255)
-        im[c.own[n], :3] = c.rgb[c.own[n]]; out[n] = im
+        im[c.own[n], :3] = c.rgb[c.own[n]]
+        if n in dc:
+            im[dc[n][0], :3] = dc[n][1][dc[n][0]]
+        out[n] = im
     return out
 
 
@@ -1131,7 +1275,8 @@ def _keep_proposal(c: Cut, spec: dict, view: str, path, height: float, secs: flo
     p = {"key": key, "view": view, "figure": fig, "height": height, "fit_code": fit_code(),
          "made": datetime.datetime.now().isoformat(timespec="seconds"), "seconds": round(secs, 1),
          "placed": {"crop": list(crop), "box": list(box), "canvas": rig.N, "S": rig.S},
-         "V": c.V, "scores": c.scores, "extras": {k: v for k, v in c.extras.items() if k != "blobs"},
+         "V": {k: v for k, v in c.V.items() if k != "discs"},   # the discs: made again by every cut
+         "scores": c.scores, "extras": {k: v for k, v in c.extras.items() if k != "blobs"},
          "how": dict(getattr(c.fits.get("torso"), "how", {})),
          "fits": {n: {"s_len": round(f.s_len, 3), "s_wid": round(f.s_wid, 3)} for n, f in c.fits.items()}}
     store.write_json(d / f"{key}.json", p)
@@ -1263,7 +1408,7 @@ def cut(build: str, seed: int = 1, blank: bool = True) -> str:
             V = c.V; order = V["order"]; out_spec["views"][view] = V; fit[view] = c.scores
             checks[view] = {k: c.extras[k] for k in ("flag", "hair_px", "other_px", "left_out", "note") if k in c.extras}
             overlay(c).save(d / f"cut_{view}.png"); Image.fromarray(c.rgb).save(d / f"figure_{view}.png")
-            inits = inits_of(c); parts = {}   # the hidden ends start from the figure's colours
+            dc = disc_colours(c); inits = inits_of(c, dc); parts = {}   # the hidden ends start from the figure's colours
             for n in order:
                 h = c.shapes[n][0].copy(); h[..., 3] = inits[n][..., 3]; parts[n] = (h,) + tuple(c.shapes[n][1:])
             px = c.rgb
@@ -1283,6 +1428,8 @@ def cut(build: str, seed: int = 1, blank: bool = True) -> str:
             for n in order:   # a limb's hidden end is a plain rounded cap in its own colour: FLUX likes to draw those as
                 if "." in n:  # flesh-coloured cut surfaces. The torso and head keep FLUX's paint (cloth carries on there)
                     hid = c.alpha[n] & ~c.own[n]; raw[n][hid, :3] = inits[n][hid, :3]
+            for n, (m, col) in dc.items():   # inside a round joint's disc: the art's own colours, never FLUX's or a tint
+                raw[n][m, :3] = col[m]
             clean = {n: ppt.main_piece(ppt.clear_white(raw[n])) for n in order}; zones = ppt.joint_zones(V, clean)
             (d / "parts" / view).mkdir(exist_ok=True); (d / "template" / view).mkdir(parents=True, exist_ok=True)
             for n in order:
