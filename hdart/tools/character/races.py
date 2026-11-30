@@ -25,7 +25,7 @@ from PIL import Image
 
 from hdart.core import comfy, config, jobs, store
 from hdart.imaging import imageops, levels, palette
-from hdart.tools.character import workshop as ws
+from hdart.tools.character import figure_check, workshop as ws
 
 BIG = 512   # the size (px) FLUX paints a unisex mannequin at
 FIG = 1024  # the size (px) of a male / female figure: it is cut into the puppet as it is (hdart.tools.character.puppet_cut)
@@ -313,8 +313,34 @@ def lineup() -> dict:
                                        "boxes": {c: figure_box(ws.ai_dir() / c) for c in cands},
                                        "looks": {c: meta.get(c, {}).get("look", "") for c in cands}}
         rows.append({"race": rid, "name": r.get("name", rid), "height": float(r.get("height", 1.0)), "cells": cells})
+    _lineup_checks(rows)
     return {"races": rows, "sexes": list(FIGURE_SEXES), "facings": ["front", "back"],
             "looks": [{"id": k, "name": v.get("name", k)} for k, v in looks(doc).items()]}
+
+
+def _lineup_checks(rows: list) -> None:
+    """The figure check (`figure_check`: hair and other extras) on the lineup's fronts and approved backs, cached in
+    work/cache/figure_check.json. Per cell `checks` {candidate: {flag, note, hair, other}}; a front cell whose approved
+    figure has hair while its approved back doesn't also gets `pair` (a note)."""
+    want = []
+    for row in rows:
+        for key, cell in row["cells"].items():
+            todo = cell["candidates"] if key.endswith(".front") else [cell["approved"]] * bool(cell["approved"])
+            want += [c for c in todo if c in cell["candidates"]]
+    res = figure_check.cached([ws.ai_dir() / c for c in want], config.data_dir() / "work" / "cache")
+    for row in rows:
+        for key, cell in row["cells"].items():
+            cell["checks"] = {}
+            for c in cell["candidates"]:
+                r = res.get(str(ws.ai_dir() / c))
+                if r is not None:
+                    cell["checks"][c] = {k: r[k] for k in ("flag", "note", "hair", "other")}
+        for sex in FIGURE_SEXES:
+            fc, bc = row["cells"][f"{sex}.front"], row["cells"][f"{sex}.back"]
+            fr, br = fc["checks"].get(fc["approved"]), bc["checks"].get(bc["approved"])
+            if fr and br and fr["flag"] and not br["flag"]:
+                fc["pair"] = "The approved front has hair and its approved back doesn't: the cut would give them " \
+                             "different heads."
 
 
 def gen_lineup(which=None, n=2, seed=1, missing=True) -> list:

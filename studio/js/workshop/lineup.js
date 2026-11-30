@@ -2,6 +2,8 @@
 // height on one ground line, so the style and the body shapes of the whole cast are judged (and approved) together
 // before anything is cut into a puppet. Figures are the Race tab's male / female candidates (op character.lineup).
 // The Look select shows the cast in one look (art style, races.json `looks`) and sets the look new fronts are made in.
+// A "hair" badge marks a figure the figure check found hair on (cell `checks`, tooltip = what was found); a front cell's
+// `pair` note says when its approved front has hair and its approved back doesn't.
 import { get, post } from "../api.js";
 // <imports>
 import { $, esc, guard, img, jobs, queue } from "./common.js";
@@ -61,8 +63,11 @@ function cellHtml(r, sex, facing) {
   if (!list.includes(file)) file = list.includes(c.approved) ? c.approved : list[0];
   LU.shown[key] = file;
   const i = list.indexOf(file), on = file && file === c.approved, d = `data-race="${r.race}" data-sex="${sex}" data-f="${facing}"`;
+  const chk = file && (c.checks || {})[file];   // the figure check: hair (or other extras) found before the cut
+  const badge = chk && chk.flag ? `<b class="lubadge" title="${esc("Figure check: " + chk.note + ". The cut would take it as body: archive or regenerate.")}">hair</b>` : "";
   const stage = `<div class="lustage ${on ? "on" : ""}" style="width:${STAGE.w}px;height:${STAGE.h}px">${file ? figureHtml(r, c, file)
-    : `<div class="hint" style="padding:12px">${c.ready === true ? (c.candidates.length ? "none in this look yet" : "no candidates yet") : esc(c.ready)}</div>`}<i></i></div>`;
+    : `<div class="hint" style="padding:12px">${c.ready === true ? (c.candidates.length ? "none in this look yet" : "no candidates yet") : esc(c.ready)}</div>`}${badge}<i></i></div>`;
+  const pair = c.pair ? `<div class="hint lupair">${esc(c.pair)}</div>` : "";
   const tag = file && facing === "front" ? `<div class="hint" style="text-align:center;margin-top:3px">${esc(lookName(c.looks[file] || ""))}</div>` : "";
   const nav = n ? `<div class="row" style="gap:4px;margin:4px 0 0;justify-content:center">
       <button data-lunav="-1" ${d} ${n > 1 ? "" : "disabled"} title="Previous candidate">◀</button><span class="hint">${i + 1} / ${n}</span>
@@ -70,7 +75,7 @@ function cellHtml(r, sex, facing) {
       <button data-luapp ${d} style="flex:1">${on ? "✓ approved" : "Approve"}</button>
       ${on ? "" : `<button data-luarc ${d} title="Archive this candidate (moves to archive/workshop/)">✕</button>`}</div>` : "";
   const more = c.ready === true ? `<button data-lumore ${d} title="Queue more candidates for this cell">＋ more</button>` : "";
-  return `<td><div class="lucell">${stage}${tag}${nav}<div class="row" style="gap:4px;margin:4px 0 0;justify-content:center">${more}</div></div></td>`;
+  return `<td><div class="lucell">${stage}${tag}${pair}${nav}<div class="row" style="gap:4px;margin:4px 0 0;justify-content:center">${more}</div></div></td>`;
 }
 function renderLineup() {
   const a = document.activeElement;
