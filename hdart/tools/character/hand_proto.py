@@ -7,6 +7,13 @@ reference (route B), then swapped in for the hand parts in a rest pose and one w
 
 Writes sheets + raw renders to <data>/work/review/2026-11-29-a11-hands/ (reads the data, writes only there).
 
+Pass 2 (MakeHuman hands from blender/assets/hands_mpfb.blend, made once by blender/hand_mpfb_export.py; route A only):
+
+    python -m hdart.tools.character.hand_proto --model mpfb [--builds halforc.male elf.female human.female]
+
+writes variants.png, extremes.png and sheet_<build>_<view>.png to <data>/work/review/2026-11-30-a11-hands-mpfb/
+(mpfb_meta, choose_variant: the per-build girth as a choice of variant, run_build_mpfb, extremes_mpfb, variants_sheet).
+
 Code map: candidate / load (the cut candidate), measure (wrist width, hand length, skin + line colours, line width),
 render_passes (Blender), fit (the 2D map render px -> paint px), toon (passes -> RGBA layers on the canvas),
 swap / walk_frame (puppet composites), flux_route (route B), sheets (the review images), main.
@@ -133,14 +140,15 @@ def measure(B, view, arm):
 
 
 # ----------------------------------------------------------------------------- Blender
-def render_passes(raw, res=768, ortho=1.6, girth=1.0, force=False):
-    """All poses x sides x views in one Blender run (cached in `raw`). Returns the seconds it took (0 if cached)."""
+def render_passes(raw, res=768, ortho=1.6, girth=1.0, force=False, jobs=None, **model):
+    """All poses x sides x views in one Blender run (cached in `raw`). Returns the seconds it took (0 if cached).
+    `model`: extra job-file keys for hand_model.py, e.g. model="mpfb", variant="male.chunky", handle="solved"."""
     raw.mkdir(parents=True, exist_ok=True)
-    jobs = [dict(name=f"{v}_{p}_{s}", pose=p, side=s, az=CAMS[v][0], el=CAMS[v][1])
-            for v in CAMS for p in POSES for s in "LR"]
+    jobs = jobs or [dict(name=f"{v}_{p}_{s}", pose=p, side=s, az=CAMS[v][0], el=CAMS[v][1])
+                    for v in CAMS for p in POSES for s in "LR"]
     if not force and all((raw / f"{j['name']}.json").exists() for j in jobs):
         return 0.0
-    cfg = dict(out=str(raw), res=res, ortho=ortho, girth=girth, jobs=jobs)
+    cfg = dict(out=str(raw), res=res, ortho=ortho, girth=girth, jobs=jobs, **model)
     with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False, encoding="utf-8") as f:
         json.dump(cfg, f)
     t0 = time.time()
@@ -498,13 +506,184 @@ def extremes(exts, out, half=75, z=2.4):
     imageops.save(sh, out / "extremes.png")
 
 
+# ----------------------------------------------------------------------------- pass 2: the MakeHuman hands (MPFB)
+OUT_MPFB = "work/review/2026-11-30-a11-hands-mpfb"
+MPFB_POSES = ("rest", "relaxed", "fist", "grip")
+GRIP_MODE = "solved"     # the build sheets' grip: the shared radius, the grip solved per variant (see hand_model.py)
+VAR_COLS = dict(lit=(232, 196, 168), shadow=(196, 150, 128), hl=(246, 222, 200), line=(70, 44, 36))
+
+
+def mpfb_meta():
+    return json.loads((config.ROOT / "blender" / "assets" / "hands_mpfb.json").read_text(encoding="utf-8"))
+
+
+def sex_of(build):
+    return "female" if "female" in build else "male"
+
+
+def choose_variant(meta, build, ratio):
+    """The per-build girth as a choice of variant: the build's sex, and of its variants the one whose wrist width
+    (across the stub, hand lengths: what the 2D fit scales by) is nearest the reference (sex.average) one x `ratio`
+    (the across / along stretch the 2D fit needed for the reference). Returns (variant, the stretch still left)."""
+    sex = sex_of(build)
+    V = meta["variants"]
+    want = V[f"{sex}.average"]["wrist_w"] * ratio
+    name = min((n for n in V if n.startswith(sex + ".")), key=lambda n: abs(math.log(V[n]["wrist_w"] / want)))
+    return name, want / V[name]["wrist_w"]
+
+
+def _ratio(RA_by_view):
+    return float(np.median([n["sc"] / n["sa"] for RA in RA_by_view.values() for n in RA["nums"].values()]))
+
+
+def run_build_mpfb(B, raw, out, meta, half=75, z=2.4):
+    """One build: the capsule model (girth as pass 1) and the MakeHuman hand (variant chosen by the same stretch
+    test), route A, sheets per view. Returns numbers and the extremes cells."""
+    nums = {}
+    # capsule model, as pass 1
+    base = {v: route_a(B, v, raw / "capsule" / "g1.00") for v in CAMS}
+    r0 = _ratio(base)
+    g = round(float(np.clip(r0, 0.8, 2.0)) * 20) / 20
+    render_passes(raw / "capsule" / f"g{g:.2f}", girth=g)
+    cap = {v: route_a(B, v, raw / "capsule" / f"g{g:.2f}") for v in CAMS}
+    # the MakeHuman hand: the reference variant first, then the chosen one
+    ref = f"{sex_of(B['build'])}.average"
+    secs = render_passes(raw / "mpfb" / ref, model="mpfb", variant=ref, handle=GRIP_MODE)
+    rr = _ratio({v: route_a(B, v, raw / "mpfb" / ref) for v in CAMS})
+    var, left = choose_variant(meta, B["build"], rr)
+    secs += render_passes(raw / "mpfb" / var, model="mpfb", variant=var, handle=GRIP_MODE)
+    mp = {v: route_a(B, v, raw / "mpfb" / var) for v in CAMS}
+    nums["capsule"] = dict(ratio_at_g1=round(r0, 3), girth=g)
+    nums["mpfb"] = dict(ref=ref, ratio_at_ref=round(rr, 3), variant=var, stretch_left=round(left, 3),
+                        ratio_after=round(_ratio(mp), 3), blender_s=round(secs, 1))
+    print(f"[hands] {B['build']}: capsule girth {g}; mpfb ratio {rr:.2f} at {ref} -> {var} (left {left:.2f})", flush=True)
+    ext = None
+    for v in CAMS:
+        comps, partsets, centres = mp[v]["comps"], mp[v]["partsets"], mp[v]["centres"]
+        for arm, n in mp[v]["nums"].items():
+            nums[f"{v}.{arm}"] = n
+        cells, heads = [], ["own (figure)", f"capsule (girth {g})", f"MakeHuman: {var}"]
+        for p in POSES:
+            for i, src in enumerate([B["figs"][v], cap[v]["comps"][p], comps[p]]):
+                far, nr = _zoom(src, centres["far"], half, z), _zoom(src, centres["near"], half, z)
+                cell = Image.new("RGB", (far.width, far.height * 2 + 4), (255, 255, 255))
+                cell.paste(far, (0, 0)); cell.paste(nr, (0, far.height + 4))
+                cells.append(_label(cell, f"{p}: {heads[i]}\nfar (top) / near"))
+        top = _grid(cells, len(heads))
+        fb = _figbox(B["figs"][v])
+        whole = [(B["figs"][v], "figure (own hands)"), (comps["relaxed"], "MakeHuman relaxed, rest"),
+                 (comps["grip"], "MakeHuman grip, rest"), (walk_frame(B, v, B["parts"][v]), "own, walk frame"),
+                 (walk_frame(B, v, partsets["relaxed"]), "relaxed, walk frame"),
+                 (walk_frame(B, v, partsets["grip"]), "grip, walk frame")]
+        wc = []
+        for im, lab in whole:
+            imr = im if isinstance(im, Image.Image) else Image.fromarray(im)
+            if imr.width != rig.N:
+                imr = imr.resize((rig.N, rig.N), Image.LANCZOS)
+            c = _on(imr).crop(fb); c = c.resize((300, int(300 * c.height / c.width)), Image.LANCZOS)
+            wc.append(_label(c, lab))
+        bottom = _grid(wc, len(wc))
+        sheet = Image.new("RGB", (max(top.width, bottom.width), top.height + bottom.height + 30), (250, 250, 250))
+        sheet.paste(top, (0, 0)); sheet.paste(bottom, (0, top.height + 30))
+        n, f_ = nums[f"{v}.armB"], nums[f"{v}.armA"]
+        _label(sheet, f"{B['build']} {v} ({B['d'].name}) | {var} (ratio at {ref} {rr:.2f}) | near: wrist {n['wrist']} px, "
+                      f"hand {n['own_l']} px, along {n['sa']:.3f} across {n['sc']:.3f} | far: {f_['sa']:.3f} / {f_['sc']:.3f}",
+               (8, top.height + 8))
+        imageops.save(sheet, out / f"sheet_{B['build']}_{v}.png")
+        if v == "front":
+            ext = dict(own=B["figs"][v], cap=cap[v]["comps"], mp=comps, c=centres["near"], n=nums[f"{v}.armB"],
+                       cn=cap[v]["nums"]["armB"], g=g, var=var, rr=rr)
+    return nums, ext
+
+
+def extremes_mpfb(exts, out, half=75, z=2.4):
+    cols = []
+    for build, e in exts.items():
+        cells = []
+        for p in POSES:
+            for lab, src in (("own", e["own"]), (f"capsule g{e['g']}", e["cap"][p]), (f"MakeHuman {e['var']}", e["mp"][p])):
+                cells.append(_label(_zoom(src, e["c"], half, z), f"{build} {p}: {lab}"))
+        gr = _grid(cells, 3)
+        txt = Image.new("RGB", (gr.width, 48), (250, 250, 250))
+        n, cn = e["n"], e["cn"]
+        _label(txt, f"{build}, near hand (front): wrist {n['wrist']} px, hand {n['own_l']} px, own hand {n['own_w']} px wide\n"
+                    f"capsule g{e['g']}: along {cn['sa']:.3f} across {cn['sc']:.3f} (across/along {cn['sc'] / cn['sa']:.2f})\n"
+                    f"MakeHuman {e['var']} (ratio {e['rr']:.2f} at the average): along {n['sa']:.3f} across {n['sc']:.3f} "
+                    f"(across/along {n['sc'] / n['sa']:.2f})", (8, 4))
+        col = Image.new("RGB", (gr.width, gr.height + txt.height), (250, 250, 250))
+        col.paste(gr, (0, 0)); col.paste(txt, (0, gr.height)); cols.append(col)
+    imageops.save(_grid(cols, len(cols), pad=16), out / "extremes.png")
+
+
+def _toon_raw(R, cols, lw=3):
+    """A render toon-shaded in render space (hand and handle by depth), on a light ground."""
+    H = _shade(R["hand"][0], R["hand"][1], R["hand"][2], cols, lw, 1.5)
+    if "cyl" in R:
+        C = _shade(R["cyl"][0], R["cyl"][1], R["cyl"][2], dict(WEAPON, line=cols["line"]), lw, 1.5)
+        front = R["cyl"][0] & (~R["hand"][0] | (R["cyl"][2] < R["hand"][2]))
+        H[front] = C[front]
+    return _on(H.clip(0, 255).astype(np.uint8))
+
+
+def variants_sheet(meta, raw, out, cam="front", res=512):
+    """All variants x the poses (the same bone values on each), raw toon renders from one camera, near hand (L);
+    the last column is the grip solved on that variant, for comparison."""
+    V = list(meta["variants"])
+    cols = list(MPFB_POSES) + ["grip (solved)"]
+    jobs = []
+    for var in V:
+        for p in cols:
+            jobs.append(dict(name=f"{var}_{p.split()[0]}{'_s' if 'solved' in p else ''}", pose=p.split()[0], side="L",
+                             az=CAMS[cam][0], el=CAMS[cam][1], variant=var, handle="solved" if "solved" in p else "fit"))
+    t0 = time.time()
+    secs = render_passes(raw, res=res, ortho=1.5, jobs=jobs, model="mpfb")
+    cells = []
+    for j in jobs:
+        R = passes(raw, j["name"])
+        im = _toon_raw(R, VAR_COLS)
+        r = R["info"].get("cyl_r")
+        cells.append(_label(im, f"{j['variant']}  {j['name'].split('_', 1)[1].replace('_s', ' (solved)')}"
+                                + (f"  handle r {r:.3f}" if r else "")))
+    sheet = _grid(cells, len(cols))
+    head = Image.new("RGB", (sheet.width, 36), (250, 250, 250))
+    _label(head, f"MakeHuman hands (MPFB {meta['mpfb']}), {cam} camera, the same bone values on every variant "
+                 f"(solved once on {meta['ref']}); grip: handle radius fitted to where those values close; last column: "
+                 f"grip solved on the variant at r {meta['handle']['r']}. Blender {secs:.0f} s for {len(jobs)} renders.", (8, 4))
+    full = Image.new("RGB", (sheet.width, sheet.height + 36), (250, 250, 250))
+    full.paste(head, (0, 0)); full.paste(sheet, (0, 36))
+    imageops.save(full, out / "variants.png")
+    return dict(blender_s=round(secs, 1), renders=len(jobs), per_render_s=round(secs / len(jobs), 2) if secs else 0.0,
+                total_s=round(time.time() - t0, 1))
+
+
+def main_mpfb(a):
+    out = Path(a.out) if a.out else config.data_dir() / OUT_MPFB
+    raw = out / "raw" / "passes"
+    raw.mkdir(parents=True, exist_ok=True)
+    meta = mpfb_meta()
+    allnums = {"variants_sheet": variants_sheet(meta, raw / "variants", out)}
+    secs = render_passes(raw / "capsule" / "g1.00", force=a.rerender)
+    exts = {}
+    for b in a.builds:
+        B = load(b)
+        nums, ext = run_build_mpfb(B, raw, out, meta)
+        allnums[b] = dict(candidate=B["d"].name, **nums); exts[b] = ext
+    extremes_mpfb(exts, out)
+    allnums["capsule_blender_s"] = round(secs, 1)
+    (out / "numbers.json").write_text(json.dumps(allnums, indent=1))
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser()
     ap.add_argument("--builds", nargs="*", default=list(BUILDS))
     ap.add_argument("--no-flux", action="store_true")
     ap.add_argument("--out", default=None)
     ap.add_argument("--rerender", action="store_true")
+    ap.add_argument("--model", choices=("capsule", "mpfb"), default="capsule",
+                    help="mpfb: pass 2, the MakeHuman hands from blender/assets/hands_mpfb.blend (route A only)")
     a = ap.parse_args(argv)
+    if a.model == "mpfb":
+        return main_mpfb(a)
     out = Path(a.out) if a.out else config.data_dir() / OUT_DEFAULT
     (out / "raw").mkdir(parents=True, exist_ok=True)
     secs = render_passes(out / "raw" / "passes" / "g1.00", force=a.rerender)

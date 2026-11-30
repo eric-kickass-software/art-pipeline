@@ -4,7 +4,16 @@ prototype (A11.16, hdart/tools/character/hand_proto.py).
     blender -b -P hand_model.py -- --jobs <jobs.json>
 
 jobs.json: {"out": dir, "res": 768, "ortho": 1.6, "voxel": 0.007, "girth": 1.0,
-            "jobs": [{"name", "pose": "relaxed"|"grip", "side": "L"|"R", "az": deg, "el": deg}, ...]}
+            "model": "capsule" (default) | "mpfb", "variant": "male.average", "handle": "fit" (default: per variant the
+            radius the shared grip closes round) | "shared" (the json's radius) | "solved" (the json's radius, the
+            grip solved on that variant), also per job, "blend": path (mpfb; default
+            assets/hands_mpfb.blend beside this script, its poses in hands_mpfb.json beside it),
+            "jobs": [{"name", "pose": "relaxed"|"grip"|"fist"|"rest" (fist / rest: mpfb only), "side": "L"|"R",
+                      "az": deg, "el": deg, "variant": optional per job (mpfb)}, ...]}
+
+model "mpfb": a MakeHuman hand (blender/hand_mpfb_export.py made the .blend; MPFB itself is not needed here), posed by
+the bone rotations in the json (the same values for every variant), subdivided once; the grip handle is the json's
+(radius / axis shared, placed against each variant's palm). Same passes and the same json of projected points.
 
 Per job, in <out>:
   <name>.hand_n.png   hand alone: camera-space normal * 0.5 + 0.5 (x right, y up, z to the viewer), alpha = coverage
@@ -262,13 +271,52 @@ def shoot(scene, path, depth16):
     bpy.ops.render.render(write_still=True)
 
 
+# ---------------------------------------------------------------------------- the MakeHuman hand (model "mpfb")
+MPFB_FLIP = Matrix(((-1, 0, 0, 0), (0, 1, 0, 0), (0, 0, 1, 0), (0, 0, 0, 1)))   # hand space (thumb -X) -> model (u = -X)
+
+
+def mpfb_meta(blend):
+    return json.load(open(os.path.splitext(blend)[0] + ".json", encoding="utf-8"))
+
+
+def mpfb_load(blend, variant):
+    """Append hand.<variant> and rig.<variant> from the .blend; returns (mesh, armature)."""
+    names = [f"hand.{variant}", f"rig.{variant}"]
+    with bpy.data.libraries.load(blend, link=False) as (src, dst):
+        missing = [n for n in names if n not in src.objects]
+        if missing:
+            raise KeyError(f"{missing} not in {blend}")
+        dst.objects = names
+    ob, rig = dst.objects
+    for o in (rig, ob):
+        bpy.context.scene.collection.objects.link(o)
+    for pb in rig.pose.bones:
+        pb.rotation_mode = "QUATERNION"
+    sub = ob.modifiers.new("subsurf", "SUBSURF")
+    sub.levels = sub.render_levels = 1
+    return ob, rig
+
+
+def mpfb_pose(rig, Q):
+    from mathutils import Quaternion
+    for pb in rig.pose.bones:
+        pb.rotation_quaternion = Quaternion(Q[pb.name]) if pb.name in Q else Quaternion()
+    bpy.context.view_layer.update()
+
+
 def main():
     global VOXEL
     a = args()
     cfg = json.load(open(a["jobs"], encoding="utf-8"))
     out, res, ortho = cfg["out"], int(cfg.get("res", 768)), float(cfg.get("ortho", 1.6))
     VOXEL, g = float(cfg.get("voxel", 0.007)), float(cfg.get("girth", 1.0))
-    grip_cyl(g)
+    mpfb = cfg.get("model", "capsule") == "mpfb"
+    if mpfb:
+        blend = cfg.get("blend") or os.path.join(os.path.dirname(os.path.abspath(__file__)), "assets", "hands_mpfb.blend")
+        meta = mpfb_meta(blend)
+        CYL.update(axis=tuple(meta["handle"]["axis"]), r=meta["handle"]["r"], length=meta["handle"]["length"])
+    else:
+        grip_cyl(g)
     os.makedirs(out, exist_ok=True)
     bpy.ops.wm.read_factory_settings(use_empty=True)
     scene = bpy.context.scene
@@ -279,16 +327,39 @@ def main():
     scene.camera = cam
     cam.data.type, cam.data.ortho_scale = "ORTHO", ortho
     cam.data.clip_start, cam.data.clip_end = 0.1, 40
-    hands = {}
-    cyl = build_cyl()
+    hands, rigs = {}, {}
+    cyl = None if mpfb else build_cyl()
     for job in cfg["jobs"]:
-        key = (job["pose"], job["side"])
-        if key not in hands:
-            hands[key] = build_hand(job["pose"], g)
         M = side_matrix(job["side"])
-        for k, h in hands.items():
-            h.matrix_world = M
-            h.hide_render = k != key
+        if mpfb:
+            var = job.get("variant") or cfg.get("variant", meta["ref"])
+            key = var
+            if var not in hands:
+                hands[var], rigs[var] = mpfb_load(blend, var)
+            mv = meta["variants"][var]
+            hmode = job.get("handle") or cfg.get("handle", "fit")
+            Q = {} if job["pose"] == "rest" else meta["poses"][job["pose"]]
+            if hmode == "fit":                       # the radius the shared grip values close round on this hand
+                CYL.update(c=tuple(mv["handle_c_fit"]), r=mv["handle_r_fit"])
+            else:                                    # the shared radius, against this hand's palm
+                CYL.update(c=tuple(mv["handle_c"]), r=meta["handle"]["r"])
+                if hmode == "solved" and job["pose"] == "grip":
+                    Q = mv["grip_solved"]            # the grip solved on this hand (not the shared values)
+            mpfb_pose(rigs[var], Q)
+            if cyl is not None:
+                bpy.data.objects.remove(cyl)
+            cyl = build_cyl()
+            for k, r in rigs.items():
+                r.matrix_world = M @ MPFB_FLIP
+                hands[k].hide_render = k != key
+            bpy.context.view_layer.update()
+        else:
+            key = (job["pose"], job["side"])
+            if key not in hands:
+                hands[key] = build_hand(job["pose"], g)
+            for k, h in hands.items():
+                h.matrix_world = M
+                h.hide_render = k != key
         cyl.matrix_world = M
         az, el = math.radians(job["az"]), math.radians(job["el"])
         d = Vector((math.sin(az) * math.cos(el), -math.cos(az) * math.cos(el), math.sin(el)))
@@ -311,7 +382,8 @@ def main():
         hand.data.materials.clear(); hand.data.materials.append(mn); shoot(scene, base + ".hand_n.png", False)
         hand.data.materials.clear(); hand.data.materials.append(mz); shoot(scene, base + ".hand_z.png", True)
         info = {"res": res, "ortho": ortho, "dist": DIST, "z_lo": DIST - 1.0, "z_span": 2.0, "az": job["az"],
-                "el": job["el"], "side": job["side"], "pose": job["pose"],
+                "el": job["el"], "side": job["side"], "pose": job["pose"], "model": "mpfb" if mpfb else "capsule",
+                "variant": key if mpfb else None,
                 "pts": {"wrist": proj((0, 0, 0)), "axis": proj((0, 0, 1.0)), "stub": proj((0, 0, -0.08)),
                         "thumb_dir": proj((1.0, 0, 0)), "palm_dir": proj((0, 1.0, 0))}}
         if job["pose"] == "grip":
