@@ -31,6 +31,8 @@ assert "joint_check" not in sc   # no joints saved for a loose figure
 # the round joints (A11.4): a disc per shoulder and hip, centred on its pivot; the sheet has the posed tile (5 a row)
 assert set(sc["discs"]) == {"armA", "armB", "legA", "legB"} and all(d["R"] > 4 for d in sc["discs"].values()), sc["discs"]
 assert all(abs(sc["discs"][k]["c"][0] * 2 - sc["joints"][f"{k}.pivot"][0]) < 1 for k in sc["discs"])
+# the feet turned to the rig (A11.5): per leg the route and the direction before / after; rebuilt_error leaves them out
+assert {"px", "share", "aim", "legA", "legB"} <= set(sc["feet"]) and all("route" in sc["feet"][k] for k in ("legA", "legB")), sc["feet"]
 from PIL import Image
 assert Image.open(r["sheets"]["elf_female_front"]).width == 5 * cut_bench.TILE
 

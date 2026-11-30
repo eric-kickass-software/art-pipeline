@@ -15,15 +15,16 @@ os.environ["HD_DATA"] = str(tmp)
 spec = pt.load(); S = rig.S; N = rig.N
 
 
-def figure(view, swing_deg=18, grow=6, ear=True, tail=False, belly=0):
+def figure(view, swing_deg=18, grow=6, ear=True, tail=False, belly=0, foot_deg=0):
     """A stand-in figure on white, 1024 px: the template's parts in a flat skin tone with a dark outline, the limbs
     `grow` px thicker (the torso `belly` px), armB swung, an ear sticking out of the head; `tail`: a ponytail hanging
-    from the head behind armB's shoulder, beside the torso."""
+    from the head behind armB's shoulder, beside the torso; `foot_deg`: legA's foot turned out about its ankle."""
     V = spec["views"][view]; parts = pt.render(spec, view, S); order = V["order"]
     piv = complex(*(np.array(rig.joint(V, V["limbs"]["armB.upper"]["from"]), float) * S)); rot = np.exp(1j * np.radians(swing_deg))
+    ank = complex(*(np.array(rig.joint(V, "legA.end"), float) * S)); rotf = np.exp(1j * np.radians(foot_deg))
     yy, xx = np.mgrid[:N, :N]; c = xx + 1j * yy; sil = np.zeros((N, N), bool)
     for n in order:
-        q = (c - piv) / rot + piv if n.startswith("armB") else c
+        q = (c - piv) / rot + piv if n.startswith("armB") else (c - ank) / rotf + ank if n == "legA.hand" else c
         x = np.clip(np.round(q.real).astype(int), 0, N - 1); y = np.clip(np.round(q.imag).astype(int), 0, N - 1)
         m = (parts[n][0][..., 3] > 127)[y, x]
         sil |= imageops.grow(m, grow if "." in n else belly if n == "torso" else 0)
@@ -169,7 +170,7 @@ ang = lambda V, k: np.degrees(np.arctan2(*(np.array(V["joints"][k]["mid"]) - np.
 assert abs((ang(cut.V, "armB") - ang(V0, "armB")) - 18) < 8, (ang(cut.V, "armB"), ang(V0, "armB"))
 assert abs(ang(cut.V, "legA") - ang(V0, "legA")) < 8
 assert cut.fits["legB.upper"].s_wid > 1.05 and 0.75 < cut.fits["legB.upper"].s_len < 1.25, cut.fits["legB.upper"]
-ys, xs = np.nonzero(cut.fg); ys0, xs0 = np.nonzero(np.any([p[0][..., 3] > 127 for p in pt.render(spec, "front", S).values()], 0))
+ys, xs = np.nonzero(cut.figure_fg); ys0, xs0 = np.nonzero(np.any([p[0][..., 3] > 127 for p in pt.render(spec, "front", S).values()], 0))
 assert abs((ys.max() - ys.min()) - (ys0.max() - ys0.min())) <= 6 and abs(ys.max() - ys0.max()) <= 4, "template height, on its ground line"
 head_own = cut.own["head"]; hy, hx = np.nonzero(head_own); tx = np.nonzero(cut.shapes["head"][0][..., 3] > 127)[1]
 assert hx.max() > tx.max() + 20, "the ear beyond the head shape belongs to the head"
@@ -178,8 +179,9 @@ ov = pc.overlay(cut); assert ov.size == (N, N)
 # ---- the bones own the pixels: on a figure shaped unlike the template (thick limbs, a wide torso), the border between
 # two parts that meet at a joint runs through it, on the joint's line: across the limb at elbows, knees, wrists and
 # ankles (the bisector of the two bones), the crease from the crotch through the hip joint (the template's shapes
-# would put it where they overlap: the thigh's reaches far past the knee)
-img2, _ = figure("front", grow=14, belly=16); c2 = pc.cut_view(spec, "front", img2)
+# would put it where they overlap: the thigh's reaches far past the knee). The feet as they stand (feet=False): turned,
+# a foot's tip moves and the ankle's border keeps the line it was cut on
+img2, _ = figure("front", grow=14, belly=16); c2 = pc.cut_view(spec, "front", img2, feet=False)
 assert pc.rebuilt_error(c2) == 0
 jm = pc.joint_miss(c2)
 assert all(v is not None and v <= 2 for j, v in jm.items() if not j.endswith(".pivot")), jm   # pivots: a disc's rim
@@ -212,10 +214,10 @@ fits_run = []; real_fit = pc.fit_view
 pc.fit_view = lambda *a, **kw: (fits_run.append(1), real_fit(*a, **kw))[1]
 prop = {"V": c2.V, "scores": c2.scores, "extras": c2.extras, "body": c2.body}
 assert pc.with_joints(c2.V, {}) == c2.V and pc.moved(c2.V, pc.joints_of(c2.V)) == []
-same = pc.cut_view(spec, "front", img2, proposal=prop)
+same = pc.cut_view(spec, "front", img2, proposal=prop, feet=False)
 assert all((same.own[n] == c2.own[n]).all() and (same.alpha[n] == c2.alpha[n]).all() for n in order), "unmoved: the fit's cut"
 k0 = c2.V["joints"]["legA"]["mid"]; knee = [k0[0], k0[1] + 14]
-c3 = pc.cut_view(spec, "front", img2, joints={"legA.mid": knee}, proposal=prop)
+c3 = pc.cut_view(spec, "front", img2, joints={"legA.mid": knee}, proposal=prop, feet=False)
 assert not fits_run, "no fit with an override"
 assert pc.rebuilt_error(c3) == 0 and c3.V["joints"]["legA"]["mid"] == knee and c3.V["joints"]["legB"] == c2.V["joints"]["legB"]
 assert [n for _, n in c3.V["limbs"]["legA.upper"]["points"]] == [n for _, n in c2.V["limbs"]["legA.upper"]["points"]], "widths kept"
@@ -229,7 +231,7 @@ assert pc.joint_miss(c3)["legA.mid"] <= 2
 s0 = c2.V["joints"]["armB"]["pivot"]; sh_ = [s0[0] - 4, s0[1] + 3]   # a nudged shoulder takes its disc along
 c4 = pc.cut_view(spec, "front", img2, joints={"armB.pivot": sh_}, proposal=prop)
 assert c4.V["discs"]["armB"]["c"] == sh_ and pc.rebuilt_error(c4) == 0, c4.V["discs"]["armB"]
-flat = pc.cut_view(spec, "front", img2, joints={"legA.mid": knee}, proposal=prop, flat=True)   # the preview's quick shapes
+flat = pc.cut_view(spec, "front", img2, joints={"legA.mid": knee}, proposal=prop, flat=True, feet=False)   # quick shapes
 assert all((flat.own[n] == c3.own[n]).all() and (flat.alpha[n] == c3.alpha[n]).all() for n in order)
 for bad in ({"legA.knee": knee}, {"tail": knee}, {"legA.mid": [k0[0], 9999]}, {"legA.mid": c2.V["joints"]["legA"]["pivot"]}):
     try:
@@ -241,6 +243,28 @@ try:
 except ValueError:
     pass
 pc.fit_view = real_fit
+
+# ---- the feet turned to the rig: legA's foot turned 55 deg out on the figure; after the cut both feet point the
+# Template's way (foot_aim) within a few degrees, the ankles are closed (no background inside the shin's width at the
+# ankle), the figure is kept as it was and the rest pose differs from it only at the feet
+img5, _ = figure("front", foot_deg=55); c5 = pc.cut_view(spec, "front", img5); c5_off = pc.cut_view(spec, "front", img5, feet=False)
+aim = pc.foot_aim(spec["views"]["front"], pt.render(spec, "front", S)); J5 = lambda n: complex(*(rig.joint(c5.V, n) * S))
+was = {}
+for k in ("legA", "legB"):
+    a, kn = J5(f"{k}.end"), J5(f"{k}.mid"); r = pc.foot_reading(c5.own[f"{k}.hand"], c5.own[f"{k}.lower"], a, kn)
+    r0 = pc.foot_reading(c5_off.own[f"{k}.hand"], c5_off.own[f"{k}.lower"], a, kn); was[k] = abs(np.degrees(np.angle(r0["d"] / aim)))
+    off = 5 if c5.V["feet"][k]["route"] != "kept" else pc.FOOT_MIN   # a foot already this close is left as it stands
+    assert abs(np.degrees(np.angle(r["d"] / aim))) < off, (k, r["deg"], np.degrees(np.angle(aim)), c5.V["feet"])
+    sh = (a - kn) / abs(a - kn); q = (Zc - a) * np.conj(sh)
+    tube = (np.abs(q.imag - r["off"]) <= r["w"] / 2 - 4) & (np.abs(q.real) <= r["w"] / 3)
+    assert tube.sum() > 50 and c5.fg[tube].all(), (k, "background at the ankle", int((tube & ~c5.fg).sum()))
+assert was["legA"] > 40, was   # it was turned out on the figure
+assert c5.V["feet"]["legA"]["route"] in ("turned", "copied") and set(c5.V["feet"]) >= {"aim", "legA", "legB"}
+assert (c5.figure_rgb == c5_off.rgb).all() and (c5.figure_fg == c5_off.fg).all(), "the figure as approved is kept"
+assert pc.rebuilt_error(c5) == 0 and pc.feet_change(c5)["px"] > 0
+own5 = np.sum([c5.own[n] for n in order], 0); assert (own5[c5.fg] == 1).all() and (own5[~c5.fg] == 0).all()
+assert not ((c5.fg != c5.figure_fg) & ~c5.feet_zone).any(), "outside the feet the rest pose is the figure"
+assert "feet" not in c5.V_fit and c5.V_fit["joints"]["legA"]["tip"] == c5_off.V["joints"]["legA"]["tip"]
 
 # ---- a race's height scales the placed figure
 _, small = pc.place(img, pc.figure_box(pt.render(spec, "front", S), order), 0.8)
@@ -283,7 +307,12 @@ for v in ("front", "back"):
         im = np.asarray(Image.open(cd / "parts" / v / f"{n}.png")); assert im.shape == (N, N, 4)
         assert (cd / "template" / v / f"{n}.png").exists() and (cd / "bands" / v / f"{n}.png").exists()
         got |= im[..., 3] > 127
-    assert (fg & ~got).sum() < 0.002 * fg.sum(), (v, int((fg & ~got).sum()))   # the parts put together give the figure back
+    feet_ = np.zeros((N, N), bool)   # the feet turned to the rig: the rest pose differs from the figure there, on purpose
+    for f in (tpl["views"][v]["feet"].get(k) for k in ("legA", "legB")):
+        if f and f.get("disc"):
+            feet_ |= (xx - f["disc"]["c"][0] * S) ** 2 + (yy - f["disc"]["c"][1] * S) ** 2 <= (8 * f["disc"]["R"] * S) ** 2
+    lost = fg & ~got & ~feet_
+    assert lost.sum() < 0.002 * fg.sum(), (v, int(lost.sum()))   # the parts put together give the figure back
 st = ppt.state("human.male")
 assert [c["id"] for c in st["candidates"]] == [cid] and not st["candidates"][0]["stale"]
 assert ppt.template_for(cd)["views"]["back"]["joints"] == tpl["views"]["back"]["joints"]
@@ -300,7 +329,9 @@ assert meta["params"]["height"] == 1.0 and meta["params"]["blank"] is True
 assert meta["joints"] == {"front": "fitted", "back": "fitted"} and "joints_note" not in meta
 src = pc.figures("human.male")
 assert all(pc.proposal_for(spec, v, src[v]) for v in ("front", "back")), "the fit is kept"
-assert all("discs" not in pc.proposal_for(spec, v, src[v])["V"] and set(tpl["views"][v]["discs"]) == {"armA", "armB", "legA", "legB"}
+assert set(meta["feet"]) == {"front", "back"} and meta["params"]["feet"] is True   # what turning the feet changed
+assert all({"discs", "feet"}.isdisjoint(pc.proposal_for(spec, v, src[v])["V"]) and "feet" in tpl["views"][v]
+           and set(tpl["views"][v]["discs"]) == {"armA", "armB", "legA", "legB"}
            for v in ("front", "back")), "the discs are in the candidate's template, made again by every cut"
 fits_run.clear(); pc.fit_view = lambda *a, **kw: (fits_run.append(1), real_fit(*a, **kw))[1]
 kb = tpl["views"]["back"]["joints"]["legB"]["mid"]; knee_b = [kb[0], kb[1] + 10]

@@ -922,7 +922,10 @@ def disc_colours(c: Cut) -> dict:
     own colours continued over its hidden part of the disc (a thigh under the torso stays thigh, never the briefs' or
     a skin tint)."""
     from PIL import ImageFilter   # here, not at the top: the fit's code hash (fit_code) covers the imports
-    discs = c.V.get("discs") or {}; N = c.fg.shape[0]; S = N / rig.PX; out = {}
+    discs = dict(c.V.get("discs") or {}); N = c.fg.shape[0]; S = N / rig.PX; out = {}
+    for k, f in (c.V.get("feet") or {}).items():   # a turned foot's ankle (turn_feet): its hidden disc under the shin
+        if isinstance(f, dict) and f.get("disc"):   # in the foot's own colours too
+            discs[f"{k}.ankle"] = {"c": f["disc"]["c"], "R": f["disc"]["R"], "over": f"{k}.lower", "under": f"{k}.hand"}
     if not discs:
         return out
     lw, line = _line_of(c.rgb, c.fg); inner = imageops.erode_cross(c.fg, lw + 1); lum = c.rgb.astype(int).sum(-1)
@@ -942,12 +945,263 @@ def disc_colours(c: Cut) -> dict:
     return out
 
 
+# Feet turned to the rig. Every figure comes with the near foot in profile and the far one toes-on (front) or heel-on
+# (back), whatever the prompt says (A11.6): cut as they stand, one foot slides sideways like a flipper in the walk and
+# a heel-on one trails a flap at the ankle. So the cut turns each foot part about its ankle to the Template's foot
+# direction for the view (foot_aim), its pixels, shape and tip with it, and the two feet end parallel. A foot too short
+# to turn into shape (foreshortened: its length under FOOT_SHORT ankle widths) takes the other foot's turned pixels,
+# scaled to its own ankle; with both short, the Template's foot shape in the foot's own colours. The ankle stays as
+# the figure has it (the foot's pixels within its width of the ankle don't move), what the turn opens beside it is
+# closed and given the figure's line. This changes the rest pose on purpose: the Cut keeps the figure as approved
+# (FeetCut.figure_rgb) and rebuilt_error leaves the feet out (feet_zone). Done after the labels, so the fit and a kept
+# proposal stay as they are (the proposal keeps the view as fitted, V_fit).
+FOOT_SHORT = 1.9   # a foot spreading less than this x its ankle's width across the shin is foreshortened: replaced
+                   # (on the 18 test views: toes-on and heel-on 1.55-1.87, profile and three-quarter 1.93-2.96)
+FOOT_DEEP = 5.0    # a foot part reaching further than this x its ankle's width down the shin's line holds shin: the
+                   # ankle sits up the leg (fix it in the joint check), the foot is left as it is (test views: feet
+                   # 1.1-4.2, the two anime backs whose ankle sits mid-shin 6.1 and 7.0)
+FOOT_FAR = 0.8     # which way a foot's long axis points: towards the mean of its pixels beyond this quantile of their
+                   # distance from the ankle
+FOOT_MIN = 10.0    # degrees: a foot this close to the aim stays as it is (a small turn gains less than its seam costs)
+FOOT_COPY = (0.8, 1.25)   # a copied foot's scale (this ankle's width / the other's), kept within: a heel-on ankle
+                          # reads narrow (the Achilles), and the far foot is hardly smaller than the near one
+FOOT_MIRROR = 100  # degrees: a turn further than this is a mirror (about the shin) and the rest: never a sole on top
+
+
+@dataclass
+class FeetCut(Cut):
+    figure_rgb: np.ndarray = None   # the placed figure as approved (before the feet turned)
+    figure_fg: np.ndarray = None
+    feet_zone: np.ndarray = None    # where the turn may change the figure (rebuilt_error leaves it out)
+    V_fit: dict = None              # the view before the feet turned: what a proposal keeps
+
+
+def foot_aim(V0: dict, base: dict) -> complex:
+    """The view's foot direction (unit, canvas px, y down): the base Template's two feet (`base`: its rendered parts)
+    read as foot_reading reads a figure's, averaged, so the two feet of every build end parallel."""
+    S = base[V0["order"][0]][0].shape[0] / rig.PX; u = []
+    for k in (k for k in _limbs(V0) if k.startswith("leg")):
+        lo = base[f"{k}.lower"][0][..., 3] > 127
+        r = foot_reading((base[f"{k}.hand"][0][..., 3] > 127) & ~lo, lo, *(complex(*(rig.joint(V0, f"{k}.{j}") * S)) for j in ("end", "mid")))
+        u += [r["d"]] if r else []
+    return _unit(sum(u))
+
+
+def foot_reading(foot: np.ndarray, lower: np.ndarray, ankle: complex, knee: complex) -> dict | None:
+    """A foot part's own direction off its pixels (not its tip, which the fit often misplaces): {"d": unit along its
+    long axis, heel to toes, pointing the way the ankle -> its far pixels does, "deg", "w": the shin's width just above
+    the ankle (its narrow rows, across the shin; "off": its middle off the ankle, across), "spread": the foot's own
+    width across the shin, "short": spread / the width of the shin's whole band above the ankle (FOOT_SHORT), "deep": how far it reaches down the shin's line (px)}; None without pixels.
+    A foot seen toes-on or heel-on hardly spreads past its ankle's width (FOOT_SHORT)."""
+    ys, xs = np.nonzero(foot)
+    if len(xs) < 20:
+        return None
+    z = xs + 1j * ys - ankle; r = np.abs(z); far = _unit(z[r >= np.quantile(r, FOOT_FAR)].mean())
+    sh = _unit(ankle - knee); q = z * np.conj(sh); ly, lx = np.nonzero(lower); ql = (lx + 1j * ly - ankle) * np.conj(sh)
+    lo = z[q.real >= np.quantile(q.real, 0.5)]; zc = lo - lo.mean()   # the long axis of its lower half (heel -> toes:
+    d = complex(*np.linalg.eigh(np.cov(np.stack([zc.real, zc.imag])))[1][:, 1])   # the sole's way, not the ankle's
+    d = d if (d * np.conj(far)).real >= 0 else -d                                  # height nor a bit of shin over it); q = z * np.conj(sh); ly, lx = np.nonzero(lower); ql = (lx + 1j * ly - ankle) * np.conj(sh)
+    spread = float(np.quantile(q.imag, 0.99) - np.quantile(q.imag, 0.01)); rows = []
+    for y in range(-44, -4, 4):   # the shin's rows above the ankle; its narrow ones (the foot's toes can show beside it)
+        b = ql.imag[(ql.real >= y) & (ql.real < y + 4)]
+        if len(b) > 8:
+            rows.append((np.quantile(b, 0.98) - np.quantile(b, 0.02), np.quantile(b, 0.02), np.quantile(b, 0.98)))
+    _, lo_, hi_ = sorted(rows)[len(rows) // 4] if rows else (0, -spread / 4, spread / 4)
+    w = float(hi_ - lo_); band = ql.imag[(ql.real > -30) & (ql.real < -4)]   # the whole band: what FOOT_SHORT is set on
+    wb = float(np.quantile(band, 0.99) - np.quantile(band, 0.01)) if len(band) > 20 else 2 * w
+    return {"d": d, "deg": round(float(np.degrees(np.angle(d))), 1), "w": max(6.0, w), "off": float(lo_ + hi_) / 2,
+            "short": spread / max(6.0, wb), "spread": spread,
+            "deep": float(np.quantile(q.real, 0.99))}
+
+
+def _warp(src: np.ndarray, a0: complex, a1: complex, k: complex, u: complex | None, box) -> np.ndarray:
+    """src (H, W[, C]) carried by p -> a1 + k * M(p - a0) (M: the mirror about direction u, or none) into `box` of a
+    canvas like it, nearest pixel (the figure's line stays crisp); zero where nothing maps."""
+    x0, y0, x1, y1 = box; yy, xx = np.mgrid[y0:y1, x0:x1]; w = (xx + 1j * yy - a1) / k
+    if u is not None:
+        w = u * u * np.conj(w)
+    q = a0 + w; x = np.round(q.real).astype(int); y = np.round(q.imag).astype(int); H, W = src.shape[:2]
+    ok = (x >= 0) & (x < W) & (y >= 0) & (y < H); out = np.zeros(src.shape, src.dtype)
+    out[y0:y1, x0:x1][ok] = src[y[ok], x[ok]]
+    return out
+
+
+def turn_feet(V: dict, V0: dict, base: dict, order, lab: np.ndarray, fg: np.ndarray, rgb: np.ndarray, shapes: dict) -> tuple:
+    """(V, lab, fg, rgb, shapes, zone): the cut with each foot turned to foot_aim (see above; V0 / base: the base
+    Template's view and its rendered parts). V's foot tips and outlines move with them, V["feet"] says per leg what was
+    done ({"route": turned / copied / template / kept, "was", "now" (deg, off the pixels), "turn", "mirrored",
+    "spread_w": foot_reading's "short", "disc": the ankle's hidden disc {c, R} (rig px), "from": the foot copied});
+    `zone`: every pixel the turn may have changed."""
+    N = fg.shape[0]; S = N / rig.PX; J = lambda n: complex(*(rig.joint(V, n) * S)); aim = foot_aim(V0, base)
+    legs = [k for k in _limbs(V) if k.startswith("leg")]; lw, line = _line_of(rgb, fg); lc = _line_rgb(rgb, fg, lw)
+    V = copy.deepcopy(V); lab = lab.copy(); rgb = rgb.copy(); shapes = dict(shapes); zone = np.zeros(fg.shape, bool)
+    feet = {k: lab == order.index(f"{k}.hand") for k in legs}; src_rgb = rgb.copy(); info = {}
+    read = {k: foot_reading(feet[k], lab == order.index(f"{k}.lower"), J(f"{k}.end"), J(f"{k}.mid")) for k in legs}
+    yy, xx = np.ogrid[:N, :N]; Z = xx + 1j * yy
+    for k, r in list(read.items()):   # (read as labelled)
+        if r is None or r["deep"] > FOOT_DEEP * r["w"]:   # nothing to turn, or the ankle sits up the shin
+            info[k] = {"route": "kept", "note": "no foot pixels" if r is None else
+                       f"the foot part reaches {r['deep'] / r['w']:.1f} ankle widths down the shin: its ankle sits up the leg"}
+            read[k] = None
+    ratio = {k: round(r["short"], 2) if r else None for k, r in read.items()}
+    short = {k: r is not None and ratio[k] < FOOT_SHORT for k, r in read.items()}
+    for k, r in list(read.items()):   # the shin's pixels just above the ankle but out beside it are the foot's (the
+        if r is not None and short[k]:   # labels' ankle line leans with the fitted tip): they go with it. Only for a
+            # foot that is replaced: a toes-on or heel-on foot's toes rise beside the shin (a turned one keeps the
+            # shin's edge as the figure has it)
+            a = J(f"{k}.end"); q = (Z - a) * np.conj(_unit(a - J(f"{k}.mid"))); lo = lab == order.index(f"{k}.lower")
+            ly, lx = np.nonzero(lo); ql = (lx + 1j * ly - a) * np.conj(_unit(a - J(f"{k}.mid"))); e = []
+            for y in np.arange(-3.5 * r["w"], -1.5 * r["w"], 3):   # the shin's two edges higher up, carried on down:
+                b = ql.imag[(ql.real >= y) & (ql.real < y + 3)]    # what is out beside them by the ankle is the toes'
+                if len(b) > 6:
+                    e.append((y + 1.5, b.min(), b.max()))
+            if len(e) >= 4:
+                e = np.array(e); fl, fr = np.polyfit(e[:, 0], e[:, 1], 1), np.polyfit(e[:, 0], e[:, 2], 1)
+                out_ = (q.imag < np.polyval(fl, q.real) - 1) | (q.imag > np.polyval(fr, q.real) + 1)
+            else:
+                out_ = np.abs(q.imag - r["off"]) > r["w"] / 2 + lw + 2
+            beside = lo & (q.real > -2 * r["w"]) & out_
+            if beside.any():
+                lab[beside] = order.index(f"{k}.hand"); feet[k] = lab == order.index(f"{k}.hand")
+                read[k] = foot_reading(feet[k], lab == order.index(f"{k}.lower"), a, J(f"{k}.mid"))
+    plan = {}
+    for k in (k for k in legs if read[k] and not short[k]):   # turned about the ankle; mirrored about the shin first
+        d = read[k]["d"]; u = None                             # when that saves a turn past FOOT_MIRROR
+        if abs(np.degrees(np.angle(aim / d))) > FOOT_MIRROR:
+            u = _unit(J(f"{k}.end") - J(f"{k}.mid")); d = u * u * np.conj(d)
+        kk = np.exp(1j * np.angle(aim / d))
+        plan[k] = ("kept", 1 + 0j, None) if u is None and abs(np.degrees(np.angle(kk))) < FOOT_MIN else ("turned", kk, u)
+    stubs = {}
+    for k in legs:   # every foot to move off the figure first, but its stub: the foot's pixels within its width of the
+        if read[k] is not None:   # ankle stay where the figure has them, so the ankle is the figure's
+            a, w = J(f"{k}.end"), read[k]["w"]; q = (Z - a) * np.conj(_unit(a - J(f"{k}.mid")))   # (the shin's own
+            stubs[k] = feet[k] & (np.abs(q.imag - read[k]["off"]) <= w / 2 + 1) & (q.real <= w / 3) & (q.real >= -1.5 * w)  # width)
+    for k, (route, kk, u) in list(plan.items()):   # the stub stays and the trim takes a little: the foot as it will
+        if route != "turned":                      # stand is read again and the turn corrected (twice at most)
+            continue
+        a = J(f"{k}.end"); m = _unit(a - J(f"{k}.mid")); box = _box(a, 3 * max(read[k]["spread"], read[k]["deep"], 60.0), N)
+        keep = (((Z - a) * np.conj(m)).real >= 0) | (np.abs(Z - a) > read[k]["w"])
+        for _ in range(2):
+            F = _warp(feet[k], a, a, kk, u, box) & keep | stubs[k]
+            now = foot_reading(F, lab == order.index(f"{k}.lower"), a, J(f"{k}.mid"))
+            if now is None or abs(np.degrees(np.angle(aim / now["d"]))) < 1.5:
+                break
+            kk = kk * np.exp(1j * np.angle(aim / now["d"]))
+        plan[k] = (route, kk, u)
+    for k in legs:
+        if read[k] is not None:
+            if plan.get(k, ("",))[0] != "kept":
+                lab[feet[k] & ~stubs[k]] = -1; rgb[feet[k] & ~stubs[k]] = 255; zone |= feet[k]
+    done = {}
+    rg = lambda z: [round(float(z.real) / S, 1), round(float(z.imag) / S, 1)]
+    for k in sorted((k for k in legs if read[k]), key=lambda k: short[k]):   # turnable feet first: a short one copies them
+        n = f"{k}.hand"; i = order.index(n); a = J(f"{k}.end"); rd = read[k]; foot = feet[k]; u = None
+        other = next((o for o in legs if o != k and o in done and not short[o]), None)
+        if not short[k]:
+            route, kk, u = plan[k]; src = (foot, src_rgb, shapes[n], a, a, kk, u, J(f"{k}.tip"))
+        elif other is not None:   # the other foot as it now stands (placed: its own pixels), scaled to this ankle's width
+            _, _, sh2, a2, tip2 = done[other]
+            sc = float(np.clip(rd["w"] / read[other]["w"], *FOOT_COPY))
+            src = (lab == order.index(f"{other}.hand"), rgb.copy(), sh2, a2, a, complex(sc), None, tip2)
+            route = "copied"
+        else:                      # both short: the Template's foot, in this foot's own colours
+            src = _template_foot(V0, base, n, src_rgb, foot, rd, aim, lw, line, lc, a); route = "template"
+        f0, c0, sh0, a0, a1, kk, u, tip0 = src
+        L = max(rd["spread"], rd["deep"], 60.0) * 2.5 * max(1.0, abs(kk)) + 40; box = _box(a1, L, N)
+        F = _warp(f0, a0, a1, kk, u, box); C = _warp(c0, a0, a1, kk, u, box)
+        SH = tuple(_warp(x, a0, a1, kk, u, box) if isinstance(x, np.ndarray) and x.shape[:2] == fg.shape else x for x in sh0)
+        tip = a1 + kk * ((u * u * np.conj(tip0 - a0)) if u is not None else (tip0 - a0))
+        done[k] = (F, C, SH, a1, tip)   # this foot as it now stands (a short one copies it)
+        # the foot's hidden end: a disc about the ankle, as wide as the ankle (a round joint: turning, the foot neither
+        # opens a gap under the shin nor swings a flap of its shape's cap out beside it)
+        m = _unit(a - J(f"{k}.mid")); rz = rd["w"] / 2 + lw + 1; side = ((Z - a) * np.conj(m)).real >= 0
+        # (as wide as the shin's end: every shin pixel by the ankle line has foot under it, wherever the ankle sits on it)
+        ly, lx = np.nonzero(lab == order.index(f"{k}.lower")); zl = lx + 1j * ly - a; ql = zl * np.conj(m)
+        end = np.abs(zl[(ql.real > -rd["w"] / 2) & (np.abs(zl) < 2.5 * rd["w"])])
+        Rh = max(rd["w"] / 2, float(end.max()) + 1 if len(end) else 0.0)
+        ankle = np.abs(Z - a) <= Rh; spread_w = ratio[k]
+        disc = {"c": rg(a), "R": round(Rh / S, 1)}
+        if route == "kept":
+            s0 = shapes[n][0].copy(); s0[..., 3] = np.where(foot | ankle, 255, 0); shapes[n] = (s0,) + tuple(shapes[n][1:])
+            info[k] = {"route": "kept", "was": rd["deg"], "now": rd["deg"], "turn": 0.0, "mirrored": False,
+                       "spread_w": spread_w, "disc": disc}
+            continue
+        # the turned foot under the stub; beside the ankle it keeps to the foot's side of the line across the shin
+        # (what the turn pushes up over the shin goes); a part drawn over the foot keeps its pixels (the foot continues
+        # under it)
+        stub = stubs[k]; F = F & (side | (np.abs(Z - a) > rd["w"] * (1.5 if route == "copied" else 1)))   # (toes rising
+        # beyond it: kept; a copy keeps further off, its instep stood higher on the other ankle)
+        zone |= F | (np.abs(Z - a) <= max(rz, 1.5 * rd["w"]) + 2 * lw + 3)
+        take = F & ~stub & (lab < i)
+        lab[take] = i; rgb[take] = C[take]
+        # close what the turn opened by the ankle (a notch between the stub and the turned foot), in the foot's colours
+        near = np.abs(Z - a) <= max(rz, 1.5 * rd["w"]) + 2 * lw + 3; cur = lab >= 0
+        g = int(max(lw + 2, rd["w"] / 2)); closed = imageops.erode(imageops.grow(cur, g), g) & ~cur
+        closed &= np.abs(Z - a) <= rd["w"] + 2 * lw   # only by the ankle (further out it would bridge the
+        closed &= imageops.erode_cross(closed | cur, 1)       # shin's edge to the toes); no 1 px spurs (stray line)
+        if closed.any():
+            known = (lab == i) & imageops.erode_cross(cur, lw + 1)
+            col = _flow(rgb.astype(float), known, closed, 3 * (lw + 4)); lab[closed] = i; rgb[closed] = np.clip(col[closed], 0, 255)
+        # soften the seam between the stub and the moved foot: their shading rarely meets (a 2 px band each side
+        # takes the mean of the foot's own colours around it, the line left alone)
+        cur = lab >= 0; own_i = lab == i; inner_ = imageops.erode_cross(cur, lw + 1); dk = rgb.astype(int).sum(-1) < line + 60
+        s_, p_ = own_i & stub, own_i & ~stub; band = ((imageops.grow(s_, 2) & p_) | (imageops.grow(p_, 2) & s_)) & inner_ & ~dk & near
+        if band.any():
+            x0, y0, x1, y1 = _box(a, 1.5 * rd["w"] + 3 * lw + 12, N); sl = np.s_[y0:y1, x0:x1]
+            okm = (own_i & ~dk)[sl].astype(float); src = rgb[sl] * okm[..., None]; acc = np.zeros(src.shape); cnt = np.zeros(okm.shape)
+            for dy in range(-3, 4):
+                for dx in range(-3, 4):
+                    acc += np.roll(src, (dy, dx), (0, 1)); cnt += np.roll(okm, (dy, dx), (0, 1))
+            b_ = band[sl]; sub = rgb[sl]; sub[b_] = np.clip(acc[b_] / np.maximum(cnt[b_], 1)[:, None], 0, 255)
+        nb = sum(np.roll(cur, (dy, dx), (0, 1)) for dy in (-1, 0, 1) for dx in (-1, 0, 1))
+        speck = cur & (nb <= 3) & near & (lab == i); lab[speck] = -1; rgb[speck] = 255; cur = lab >= 0   # stray pixels
+        ring = cur & ~imageops.erode_cross(cur, lw) & near & ((lab == i) | (lab == order.index(f"{k}.lower")))
+        rgb[ring & (rgb.astype(int).sum(-1) > line + 60)] = lc   # the figure's line round the new edge
+        s0 = SH[0].copy(); s0[..., 3] = np.where((lab == i) | F | ankle, 255, 0)
+        shapes[n] = (s0,) + tuple(SH[1:])
+        V["joints"][k]["tip"] = rg(tip)
+        if u is not None:   # mirrored: the outline's sides swap
+            V["limbs"][n]["points"] = [[t, -q] for t, q in V["limbs"][n]["points"]][::-1]
+        if route != "turned":
+            pts = (V0 if route == "template" else V)["limbs"][f"{other}.hand" if route == "copied" else n]["points"]
+            V["limbs"][n]["points"] = [[t, round(float(q * abs(kk)), 1)] for t, q in pts]
+        now = foot_reading(lab == i, lab == order.index(f"{k}.lower"), a, J(f"{k}.mid"))
+        info[k] = {"route": route, "was": rd["deg"], "now": now["deg"] if now else None,
+                   "turn": round(float(np.degrees(np.angle(kk if route == "turned" else aim / rd["d"]))), 1),
+                   "mirrored": u is not None,
+                   "spread_w": spread_w, "disc": disc, **({"from": other} if route == "copied" else {})}
+    V["feet"] = {"aim": round(float(np.degrees(np.angle(aim))), 1), **info}
+    return V, lab, lab >= 0, rgb, shapes, zone
+
+
+def _line_rgb(rgb, fg, lw) -> tuple:
+    """The figure's line colour: the median of its silhouette's outer ring."""
+    ring = fg & ~imageops.erode_cross(fg, lw)
+    return tuple(int(v) for v in np.median(rgb[ring], 0)) if ring.any() else (40, 40, 40)
+
+
+def _template_foot(V0, base: dict, n, rgb, foot, rd, aim, lw, line, lc, a) -> tuple:
+    """(mask, rgb, shape, a0, a1, k, None, tip) of the base Template's foot n (`base`: the base view rendered) for a foot
+    that can't be turned: scaled to this ankle, turned to the aim, filled with the foot's own colour (shaded as the clay
+    is) and the figure's line (`lc`) round it."""
+    S = foot.shape[0] / rig.PX; k_ = n.split(".")[0]; sh = base[n]; m = sh[0][..., 3] > 127
+    a0, t0 = (complex(*(rig.joint(V0, f"{k_}.{j}") * S)) for j in ("end", "tip"))
+    lo = base[f"{k_}.lower"][0][..., 3] > 127; mid = complex(*(rig.joint(V0, f"{k_}.mid") * S))
+    w0 = foot_reading(m & ~lo, lo, a0, mid)["w"]   # the ankle's width on the Template
+    px = rgb[foot].astype(int); px = px[px.sum(1) > line + 120]; tone = np.median(px, 0) if len(px) else np.array([200, 170, 150])
+    clay = sh[0][..., :3].astype(float).mean(-1); shade = clay / max(1.0, float(np.median(clay[m])))
+    col = np.clip(tone[None, None] * shade[..., None], 0, 255).astype(np.uint8); col[m & ~imageops.erode_cross(m, lw)] = lc
+    d0 = foot_reading(m & ~lo, lo, a0, mid)["d"]
+    return m & ~lo, col, sh, a0, a, (rd["w"] / w0) * np.exp(1j * np.angle(aim / d0)), None, t0
+
+
 def cut_view(spec: dict, view: str, img: Image.Image, height: float = 1.0, joints: dict | None = None,
-             proposal: dict | None = None, flat: bool = False) -> Cut:
+             proposal: dict | None = None, flat: bool = False, feet: bool = True) -> Cut:
     """Fit and cut one view of a figure (CPU only). `spec` is the base template. With a `proposal` (a fit kept by
     proposal_for: the build's view as fitted) no fit runs: that view is cut again, its joints moved to `joints` when
     given (with_joints; joints_of's shape, rig px). `flat` (with a proposal): the shapes unshaded (flat_shapes), same
-    parts and borders, for a quick preview."""
+    parts and borders, for a quick preview. `feet`: the feet turned to the rig (turn_feet; off: cut as they stand).
+    Returns a FeetCut: rgb / fg are the rest pose the parts give, figure_rgb / figure_fg the figure as approved."""
     if joints is not None and proposal is None:
         raise ValueError("a joints override moves a proposal's joints: give the proposal (proposal_for)")
     V0 = spec["views"][view]; order = V0["order"]; S = rig.S; flat = flat and proposal is not None
@@ -961,21 +1215,36 @@ def cut_view(spec: dict, view: str, img: Image.Image, height: float = 1.0, joint
     else:   # the fit's scores and figure check stay the proposal's: they say how the fit went, not the nudge
         V = copy.deepcopy(proposal["V"]) if joints is None else with_joints(proposal["V"], joints)
         fits, scores, extras, fit_fg = {}, dict(proposal["scores"]), dict(proposal["extras"]), proposal.get("body")
-    V.pop("discs", None)   # the discs follow the joints: made again on every cut
+    V.pop("discs", None); V.pop("feet", None)   # both follow the joints: made again on every cut
     one = copy.deepcopy(spec); one["views"] = {view: V}
     shapes = render(one, view, S)
     lab, discs = round_joints(V, order, labels(order, shapes, fg, V), fg, rgb)
+    fig_rgb, fig_fg, V_fit, zone = rgb, fg, copy.deepcopy(V), np.zeros(fg.shape, bool)
+    if feet:
+        V, lab, fg, rgb, shapes, zone = turn_feet(V, V0, base, order, lab, fg, rgb, shapes)
     own, alpha = parts_from(order, shapes, lab)
     alpha = round_alpha(order, lab, fg, alpha, discs)
     V["discs"] = {k: {"c": [round(d["c"].real / S, 1), round(d["c"].imag / S, 1)], "R": round(d["R"] / S, 1),
                       "over": d["over"], "under": d["under"]} for k, d in discs.items()}
-    return Cut(view, V, rgb, fg, shapes, own, alpha, fits, scores, fit_fg, extras)
+    return FeetCut(view, V, rgb, fg, shapes, own, alpha, fits, scores, fit_fg, extras, fig_rgb, fig_fg, zone, V_fit)
 
 
 def rebuilt_error(cut: Cut) -> float:
-    """Share of the figure's pixels the parts' visible areas don't give back (0 = the cut loses nothing)."""
-    got = np.any(list(cut.own.values()), 0)
-    return float((cut.fg & ~got).sum() / max(1, cut.fg.sum()))
+    """Share of the figure's pixels the parts' visible areas don't give back, or show where the figure has none (0 = the
+    cut loses nothing), the feet left out where they were turned (feet_zone; feet_change says what changed there)."""
+    got = np.any(list(cut.own.values()), 0); fig = getattr(cut, "figure_fg", None); fig = cut.fg if fig is None else fig
+    zone = getattr(cut, "feet_zone", None); keep = ~zone if zone is not None else np.ones(fig.shape, bool)
+    return float(((fig ^ got) & keep).sum() / max(1, fig.sum()))
+
+
+def feet_change(cut: Cut) -> dict:
+    """What turning the feet did to the rest pose: {"px": figure pixels that now differ (gone, added or another colour),
+    "share": of the figure, per leg V["feet"]'s reading (route, was / now deg, ...), "aim"}."""
+    fig = getattr(cut, "figure_fg", None)
+    if fig is None or cut.feet_zone is None:
+        return {"px": 0, "share": 0.0}
+    diff = (fig ^ cut.fg) | (fig & cut.fg & (np.abs(cut.figure_rgb.astype(int) - cut.rgb.astype(int)).sum(-1) > 30))
+    return {"px": int(diff.sum()), "share": round(float(diff.sum() / max(1, fig.sum())), 4), **(cut.V.get("feet") or {})}
 
 
 def seams(V: dict) -> list:
@@ -1275,7 +1544,9 @@ def _keep_proposal(c: Cut, spec: dict, view: str, path, height: float, secs: flo
     p = {"key": key, "view": view, "figure": fig, "height": height, "fit_code": fit_code(),
          "made": datetime.datetime.now().isoformat(timespec="seconds"), "seconds": round(secs, 1),
          "placed": {"crop": list(crop), "box": list(box), "canvas": rig.N, "S": rig.S},
-         "V": {k: v for k, v in c.V.items() if k != "discs"},   # the discs: made again by every cut
+         # as fitted: the discs and the feet's turn are made again by every cut (a proposal holds no turned foot, so
+         # the kept ones from before the feet turn are as good as new ones)
+         "V": {k: v for k, v in (getattr(c, "V_fit", None) or c.V).items() if k not in ("discs", "feet")},
          "scores": c.scores, "extras": {k: v for k, v in c.extras.items() if k != "blobs"},
          "how": dict(getattr(c.fits.get("torso"), "how", {})),
          "fits": {n: {"s_len": round(f.s_len, 3), "s_wid": round(f.s_wid, 3)} for n, f in c.fits.items()}}
@@ -1286,15 +1557,15 @@ def _keep_proposal(c: Cut, spec: dict, view: str, path, height: float, secs: flo
 
 
 def view_cut(spec: dict, view: str, path, height: float = 1.0, joints: dict | None = None,
-             proposal: dict | None = None, flat: bool = False) -> tuple:
+             proposal: dict | None = None, flat: bool = False, feet: bool = True) -> tuple:
     """(Cut, proposal) of a figure file's view: the kept proposal (or `proposal`) cut again without a fit, its joints
-    moved to `joints` when given; with none kept, the fit runs first and is kept. `flat`: as cut_view."""
+    moved to `joints` when given; with none kept, the fit runs first and is kept. `flat`, `feet`: as cut_view."""
     p = proposal or proposal_for(spec, view, path, height); img = Image.open(path)
     if p is None:
-        t = time.time(); c = cut_view(spec, view, img, height); p = _keep_proposal(c, spec, view, path, height, time.time() - t)
+        t = time.time(); c = cut_view(spec, view, img, height, feet=feet); p = _keep_proposal(c, spec, view, path, height, time.time() - t)
         if joints is None:
             return c, p
-    return cut_view(spec, view, img, height, joints, p, flat), p
+    return cut_view(spec, view, img, height, joints, p, flat, feet), p
 
 
 def propose(build: str) -> dict:
@@ -1386,15 +1657,16 @@ def preview_joints(build: str, view: str, joints: dict | None = None) -> dict:
             "rebuilt_error": round(rebuilt_error(c), 4), "joints": J, "moved": moved(p["V"], J)}
 
 
-def cut(build: str, seed: int = 1, blank: bool = True) -> str:
+def cut(build: str, seed: int = 1, blank: bool = True, feet: bool = True) -> str:
     """Cut a build's approved figure (front + back) into a paint candidate; returns its id. Per view: fit + cut on the
     CPU, then one FLUX pass paints the hidden ends. With `blank`, the front head's face is taken off first
-    (puppet_paint.blank_head), since faces are their own layers (Face tab); figure_<view>.png keeps the approved art."""
+    (puppet_paint.blank_head), since faces are their own layers (Face tab); figure_<view>.png keeps the approved art.
+    `feet`: the feet turned to the rig (turn_feet; the rest pose then differs from the figure there, on purpose)."""
     race, sex = build.split(".", 1); src = figures(build)
     spec = pt.load(); S = rig.S; P = ppt.composed(build)
     height = float(races.races_doc()["races"][race].get("height", 1.0))
     cid, d = store.new(ppt.out_dir(build), seed); (d / "parts").mkdir()
-    out_spec = copy.deepcopy(spec); fit = {}; prompts = {}; checks = {}; how_j = {}; notes = {}; st = ws.load_state()
+    out_spec = copy.deepcopy(spec); fit = {}; prompts = {}; checks = {}; how_j = {}; notes = {}; turned = {}; st = ws.load_state()
     out_spec["from"] = {"build": build, "fitted": True, **{v: ws.rel(p) for v, p in src.items()}}
     try:
         for i, view in enumerate(("front", "back")):
@@ -1404,10 +1676,11 @@ def cut(build: str, seed: int = 1, blank: bool = True) -> str:
             if not sv and other_joints(build, view, st):
                 notes[view] = f"joints saved for {', '.join(other_joints(build, view, st))}, not the approved figure: fitted"
             store.progress(d, 1 + 2 * i, 5, f"{'cutting on the kept fit' if prop else 'fitting the rig to the figure'} ({view})", seed)
-            c, _ = view_cut(spec, view, src[view], height, sv["joints"] if sv else None, prop)
-            V = c.V; order = V["order"]; out_spec["views"][view] = V; fit[view] = c.scores
+            c, _ = view_cut(spec, view, src[view], height, sv["joints"] if sv else None, prop, feet=feet)
+            V = c.V; order = V["order"]; out_spec["views"][view] = V; fit[view] = c.scores; turned[view] = feet_change(c)
             checks[view] = {k: c.extras[k] for k in ("flag", "hair_px", "other_px", "left_out", "note") if k in c.extras}
-            overlay(c).save(d / f"cut_{view}.png"); Image.fromarray(c.rgb).save(d / f"figure_{view}.png")
+            overlay(c).save(d / f"cut_{view}.png")   # the figure as approved (the parts' rest pose may turn its feet)
+            Image.fromarray(c.figure_rgb if getattr(c, "figure_rgb", None) is not None else c.rgb).save(d / f"figure_{view}.png")
             dc = disc_colours(c); inits = inits_of(c, dc); parts = {}   # the hidden ends start from the figure's colours
             for n in order:
                 h = c.shapes[n][0].copy(); h[..., 3] = inits[n][..., 3]; parts[n] = (h,) + tuple(c.shapes[n][1:])
@@ -1440,7 +1713,8 @@ def cut(build: str, seed: int = 1, blank: bool = True) -> str:
                 Image.fromarray(parts[n][0]).save(d / "template" / view / f"{n}.png")
             prompts[view] = {"complete": P[view]["complete"]}
         store.write_meta(d, "paint", seed=seed, prompts=prompts, inputs={v: ws.rel(p) for v, p in src.items()},
-                         params={"cut": True, "height": height, "blank": blank}, build=build, fit=fit,
+                         params={"cut": True, "height": height, "blank": blank, "feet": feet}, build=build, fit=fit,
+                         feet=turned,           # per view: what turning the feet changed (feet_change)
                          figure_check=checks,   # per view: hair found on the figure and left out of the fit
                          joints=how_j,          # per view: "fitted" (the proposal) or "nudged" (Eric's, joint check)
                          **({"joints_note": notes} if notes else {}),

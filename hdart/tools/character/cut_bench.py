@@ -174,13 +174,16 @@ def bench_view(spec: dict, view: str, img: Image.Image, height: float = 1.0, lab
     jm = pc.joint_miss(c)   # shoulders and hips left out of the worst: their border is a disc's rim, not a line
     miss = {j: v for j, v in jm.items() if v is not None and not j.endswith(".pivot")}
     worst = max(miss, key=miss.get) if miss else None
-    tiles = [_tile(Image.fromarray(c.rgb), box, f"{label} {view}: figure"),
+    fc = pc.feet_change(c); turned = ", ".join(f"{k} {v['route']}" for k, v in fc.items() if isinstance(v, dict))
+    tiles = [_tile(Image.fromarray(c.figure_rgb), box, f"{label} {view}: figure"),
              _tile(ov, box, f"cut (low: {', '.join(low) or 'none'})" + (f", hair left out of the fit: {out} px" if out else "")),
              _tile(_draw_landmarks(ov, lm), box, "neck blue, crotch/spine red, ankle green, armpit pink, shoulder orange, hip cyan"),
-             _tile(_rebuilt(c), box, f"rebuilt (red = lost {pc.rebuilt_error(c):.3f})"
+             _tile(_rebuilt(c), box, f"rebuilt (red = lost {pc.rebuilt_error(c):.3f}; feet: {turned})"
                    + (f", border off joint: {worst} {miss[worst]:.0f} px" if worst else "")),
              _posed_tile(c, spec, box)]
-    scores = {"scores": c.scores, "low": low, "rebuilt_error": round(pc.rebuilt_error(c), 4), "joint_miss": jm,
+    scores = {"scores": c.scores, "low": low, "joint_miss": jm,
+              "rebuilt_error": round(pc.rebuilt_error(c), 4),   # the feet left out: turning them changes the rest pose
+              "feet": fc,   # per leg: route (turned / copied / template / kept), the foot's direction before / after (deg)
               "landmarks": lm, "rig": rig_check(c, lm),
               "rig_from": getattr(c.fits["torso"], "how", {}),   # per torso joint: measured, (top) mirrored or fit
               "discs": c.V.get("discs"),   # the round joints (rig px): centre, radius, the part on top and under
