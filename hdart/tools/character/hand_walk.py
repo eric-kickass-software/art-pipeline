@@ -279,7 +279,17 @@ HAND_LOOK6B = dict(HAND_LOOK6, pose="relaxed_hang", fit_pose="relaxed_hang", loo
                           "halforc.male": {"front_L": -20.0, "front_R": 0.0, "back_R": 20.0, "back_L": 20.0}})
 # pass 7 (work/review/2026-11-30-a11-hands-pass7): pass 6b's pose and views (elf.female's own sweep, see hand_pass7),
 # the fingers outlined one by one and the fill in up to five tones of the ramp (hp.LOOK7, tones7)
-HAND_LOOK7 = dict(HAND_LOOK6B, look5b=dict(hp.LOOK7), tones=7)
+HAND_LOOK7 = dict(HAND_LOOK6B, look5b=dict(hp.LOOK7), tones=7,
+                  # near hands: front_L, back_R; far hands: front_R, back_L. elf.female: its own sweep's top picks
+                  # (sweep_*_elf.female_relaxed_hang.png), except the back far hand: roll -90 pitch 20 by eye, the only
+                  # view without the thumb hanging straight down and the fingers spread (every view with a better mask
+                  # score has them); the same view for the other builds' back far hands
+                  roll={"*": {"front_L": 30.0, "front_R": -30.0, "back_R": -30.0, "back_L": -90.0},
+                        "halforc.male": {"front_L": 45.0, "front_R": -30.0, "back_R": -30.0, "back_L": -90.0},
+                        "elf.female": {"front_L": 45.0, "front_R": -15.0, "back_R": -30.0, "back_L": -90.0}},
+                  pitch={"*": {"front_L": -20.0, "front_R": -20.0, "back_R": 20.0, "back_L": 20.0},
+                         "halforc.male": {"front_L": -20.0, "front_R": 0.0, "back_R": 20.0, "back_L": 20.0},
+                         "elf.female": {"front_L": 20.0, "front_R": 20.0, "back_R": 20.0, "back_L": 20.0}})
 
 
 def per_build(x, build):

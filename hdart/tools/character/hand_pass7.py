@@ -33,8 +33,9 @@ STEP_LOOKS = (("pass 6b", hw.HAND_LOOK6B),
               ("+ finger outlines", dict(LOOK7, look5b=dict(hp.LOOK7, l7_form=False, l7_contact=False))),
               ("+ form shading", dict(LOOK7, look5b=dict(hp.LOOK7, l7_contact=False))),
               ("+ contact shadows (pass 7)", LOOK7))
-# the views chosen from the sweeps by eye ({build: {hand_name: (roll, pitch)}}); filled in after the sweep sheets
-SWEEP_PICK = {}
+# the views chosen from the sweeps by eye ({build: {hand_name: (roll, pitch)}}; the rest: the top score). The choices are
+# in hw.HAND_LOOK7's roll / pitch
+SWEEP_PICK = {"elf.female": {"back_far": (-90, 20)}}
 
 _M = {}
 

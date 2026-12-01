@@ -798,7 +798,7 @@ def _look7(img, H, NH, ZH, along, F, m, cols, L, gap, fid, D=None, K=None, dbg=N
         lxy = _unit([LIGHT[0], -LIGHT[1]])
         deep = ~_smear(~H, lxy[0], lxy[1], L["speck_in"] * m["wrist"] * SS) & (fid <= 1) & body
         idx = np.where(deep & (idx <= 1), 3, idx)
-        small = (body & (idx <= 1))[::SS, ::SS]
+        small = (body & (idx <= 2) & (fid <= 1))[::SS, ::SS]    # mid and shadow together (else a mid ring stays)
         near = _dil(~body & H, 1.5 * SS)[::SS, ::SS]
         drop = np.zeros_like(small)
         for c in _components(small):
@@ -806,7 +806,7 @@ def _look7(img, H, NH, ZH, along, F, m, cols, L, gap, fid, D=None, K=None, dbg=N
             if not near[yi, xi].any():
                 drop[yi, xi] = True
         big = np.repeat(np.repeat(drop, SS, 0), SS, 1)[:H.shape[0], :H.shape[1]]
-        idx = np.where(_dil(big, SS) & body & (idx <= 1), 3, idx)
+        idx = np.where(_dil(big, SS) & body & (idx <= 2) & (fid <= 1), 3, idx)
     idx[gap & body] = 1
     idx = _median_idx(idx, body, L.get("l7_median", 0))
     # --- the lines' seeds
