@@ -888,11 +888,14 @@ def _paint_one(build, d, cid, sd, spec, rendered, lays, ramp, P, guide):
 
 
 def template_for(d) -> dict:
-    """The template a candidate was painted on (pivots/joints match its parts); the current one if not stored."""
+    """The template a candidate was painted on (pivots/joints match its parts); the current one if not stored. A
+    painted candidate takes the current template's draw order; a cut keeps the order it was cut with."""
     f = d / "template.json"
     if not f.exists():
         return pt.load()
     spec = pt.checked(json.loads(f.read_text(encoding="utf-8")), f)
+    if (spec.get("from") or {}).get("fitted"):   # a cut (puppet_cut.cut): the part on top owns a round joint's disc
+        return spec                              # (A11.18), so its parts only fit together in the order they were cut in
     cur = pt.load()   # the draw order is not geometry: always the current template's (same parts), so a reorder applies to old paints
     for v, V in spec["views"].items():
         o = cur["views"].get(v, {}).get("order")

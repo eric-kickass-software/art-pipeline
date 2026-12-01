@@ -1134,11 +1134,12 @@ def cut_view(spec: dict, view: str, img: Image.Image, height: float = 1.0, joint
     rgb, fg = place(img, figure_box(base, order), height)
     if proposal is None:
         fit_fg, extras = body(rgb, fg)
-        fits = fit_view(V0, base, fit_fg)
+        fits = fit_view(fit_view_of(V0), base, fit_fg)   # the fit never sees the draw order (FIT_ORDER)
         V = build_template(V0, fits, S); scores = {n: round(f.score, 2) for n, f in fits.items()}
     else:   # the fit's scores and figure check stay the proposal's: they say how the fit went, not the nudge
         V = copy.deepcopy(proposal["V"]) if joints is None else with_joints(proposal["V"], joints)
         fits, scores, extras, fit_fg = {}, dict(proposal["scores"]), dict(proposal["extras"]), proposal.get("body")
+    V["order"] = list(order)   # who is on top is the live template's: it decides the cut (labels, discs) and is stored
     V.pop("discs", None)   # the discs follow the joints: made again on every cut
     one = copy.deepcopy(spec); one["views"] = {view: V}
     shapes = render(one, view, S)
@@ -1454,16 +1455,36 @@ def fit_code() -> str:
     return hashlib.sha1(src.encode("utf-8")).hexdigest()[:12]
 
 
+# The fit doesn't read the draw order (which part is on top is the cut's question): it is handed the view with this
+# fixed order, and a proposal is keyed on that view, so a reorder in the Template neither moves the fit (fit_view draws
+# its samples part by part in order) nor drops the kept proposals and saved joints. It is the order both views had on
+# 2026-11-30, so the keys made before then stay the same.
+FIT_ORDER = ("armA.hand", "armA.lower", "armA.upper", "legA.hand", "legA.lower", "legA.upper", "torso",
+             "legB.hand", "legB.lower", "legB.upper", "head", "armB.hand", "armB.lower", "armB.upper")
+
+
+def fit_order(order) -> list:
+    """The fit's order of a view's parts: FIT_ORDER's names that are there, then any others sorted."""
+    have = set(order)
+    return [n for n in FIT_ORDER if n in have] + sorted(have - set(FIT_ORDER))
+
+
+def fit_view_of(V: dict) -> dict:
+    """The template view V as the fit sees it (and a proposal is keyed on): a shallow copy with the fit's order."""
+    return {**V, "order": fit_order(V["order"])}
+
+
 def proposal_dir() -> Path:
     """<data>/work/cache/cut_proposal: one <key>.json (+ <key>_body.png) per fitted figure view."""
     return config.data_dir() / "work" / "cache" / "cut_proposal"
 
 
 def proposal_key(spec: dict, view: str, path, height: float = 1.0) -> str:
-    """What a proposal is good for: the figure file's bytes, the template's view, the race's height, the fit's code.
-    Any change gives another key, so a stale proposal is never read (old files just stay)."""
+    """What a proposal is good for: the figure file's bytes, the template's view (in the fit's order: a reorder keeps
+    the key), the race's height, the fit's code. Any change gives another key, so a stale proposal is never read (old
+    files just stay)."""
     h = hashlib.sha1(Path(path).read_bytes())
-    h.update(json.dumps(spec["views"][view], sort_keys=True).encode()); h.update(f"|{view}|{float(height)}|{fit_code()}".encode())
+    h.update(json.dumps(fit_view_of(spec["views"][view]), sort_keys=True).encode()); h.update(f"|{view}|{float(height)}|{fit_code()}".encode())
     return h.hexdigest()[:16]
 
 
@@ -1489,7 +1510,8 @@ def _keep_proposal(c: Cut, spec: dict, view: str, path, height: float, secs: flo
     p = {"key": key, "view": view, "figure": fig, "height": height, "fit_code": fit_code(),
          "made": datetime.datetime.now().isoformat(timespec="seconds"), "seconds": round(secs, 1),
          "placed": {"crop": list(crop), "box": list(box), "canvas": rig.N, "S": rig.S},
-         "V": {k: v for k, v in c.V.items() if k != "discs"},   # the discs: made again by every cut
+         # the discs: made again by every cut; the order: the fit's (cut_view puts the live one back)
+         "V": {**{k: v for k, v in c.V.items() if k != "discs"}, "order": fit_order(c.V["order"])},
          "scores": c.scores, "extras": {k: v for k, v in c.extras.items() if k != "blobs"},
          "how": dict(getattr(c.fits.get("torso"), "how", {})),
          "fits": {n: {"s_len": round(f.s_len, 3), "s_wid": round(f.s_wid, 3)} for n, f in c.fits.items()}}
