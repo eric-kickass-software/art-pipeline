@@ -28,6 +28,7 @@ POSE = "relaxed_hang"
 Z = 4
 
 LOOK7 = hw.HAND_LOOK7
+LOOK7B = hw.HAND_LOOK7B     # pass 7b: summary column "pass 7b" and the walk (see hw.HAND_LOOK7B)
 LOOK7_5C = dict(hw.HAND_LOOK5C, look5b=dict(hp.LOOK7), tones=7)       # pass 7's look on pass 5c's poses and views
 STEP_LOOKS = (("pass 6b", hw.HAND_LOOK6B),
               ("+ finger outlines", dict(LOOK7, look5b=dict(hp.LOOK7, l7_form=False, l7_contact=False))),
@@ -43,10 +44,10 @@ _M = {}
 def one_hand(B, view, arm, R, look, dbg=None):
     """generic_hands' work for one hand on the render R (the fit made on R itself): dict(hand, lower, m, F, line)."""
     look = dict(hw.HAND_LOOK4, **look)
-    k = (B["build"], view, arm, look["tones"], look["contrast"], look["deep"], look["lw"])
+    k = (B["build"], view, arm, repr(look["tones"]), look["contrast"], look["deep"], look["lw"])
     if k not in _M:
         m = hp.measure(B, view, arm)
-        m.update(hw.tones7(B, view, arm) if look["tones"] == 7 else hw.skin_cols(B, view, arm, look["contrast"], look["deep"]))
+        m.update(hw.hand_tones(B, view, arm, look["tones"], look["contrast"], look["deep"]))
         m["lw"] = max(1.5, look["lw"] * m["lw"])
         _M[k] = m
     m = dict(_M[k], pose=R["info"]["pose"])
@@ -191,7 +192,7 @@ def main(argv=None):
     out.mkdir(parents=True, exist_ok=True)
     p = out / "numbers.json"
     nums = {}
-    looks = {"6b": hw.HAND_LOOK6B, "7": LOOK7, "7 on 5c poses": LOOK7_5C}
+    looks = {"6b": hw.HAND_LOOK6B, "7": LOOK7, "7b": LOOK7B}      # pass 7b: the 5c-poses column gave way to 7b
     rows = []
     for b in a.builds:
         B = hp.load(b, hw.CIDS.get(b))
@@ -205,11 +206,11 @@ def main(argv=None):
             sets = [(f"pass {k}", h5b.generic(B, h5b.var_for(b, looks[k]), looks[k])) for k in looks]
             rows += h6.summary_rows(B, sets, var)
             imageops.save(h5.stack(rows[-3:]), out / f"summary_{b}.png")
-            n["roll"] = hw.per_build(LOOK7["roll"], b); n["pitch"] = hw.per_build(LOOK7["pitch"], b)
-            n["pose"] = LOOK7["pose"]; n["variant"] = var
-            n["look7"] = dict(hp.LOOK5B, **LOOK7["look5b"])
+            n["roll"] = hw.per_build(LOOK7B["roll"], b); n["pitch"] = hw.per_build(LOOK7B["pitch"], b)
+            n["pose"] = LOOK7B["pose"]; n["variant"] = var
+            n["look7"] = dict(hp.LOOK5B, **LOOK7B["look5b"]); n["tones"] = LOOK7B["tones"]
         if "walk" in a.steps:
-            _, _, _, wn = hw.run_walk(b, hp.mpfb_meta(), out, look=dict(LOOK7, variant=var), ramp=False)
+            _, _, _, wn = hw.run_walk(b, hp.mpfb_meta(), out, look=dict(LOOK7B, variant=var), ramp=False)
             n["walk"] = wn
         print(f"[pass7] {b} done", flush=True)
     if rows:

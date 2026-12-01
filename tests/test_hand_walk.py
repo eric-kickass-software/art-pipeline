@@ -227,3 +227,12 @@ def test_relaxed_hang_pose_and_look6b():
 def test_relaxed_jobs_pitch_per_view_and_side():
     js = {j["name"]: j["pitch"] for j in hw.relaxed_jobs({"front_L": 45}, pitch={"front_L": 20, "back_R": -20})}
     assert js["front_relaxed_L"] == 20 and js["back_relaxed_R"] == -20 and js["front_relaxed_R"] == 0
+
+
+def test_look7b_keeps_look7_and_moves_the_elf_front_near_view():
+    L7, L = hw.HAND_LOOK7, hw.HAND_LOOK7B
+    assert hw.per_build(L["roll"], "elf.female")["front_L"] == 30.0 and hw.per_build(L["pitch"], "elf.female")["front_L"] == -20.0
+    assert hw.per_build(L7["roll"], "elf.female")["front_L"] == 45.0 and L7["tones"] == 7 and not L7["look5b"].get("l7_blotch")
+    assert L["look5b"]["l7_blotch"] and L["tones"] == dict(min_step=18.0)
+    for k in ("halforc.male", "human.male"):
+        assert hw.per_build(L["roll"], k) == hw.per_build(L7["roll"], k)

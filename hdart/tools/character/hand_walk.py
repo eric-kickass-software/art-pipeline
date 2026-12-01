@@ -154,7 +154,7 @@ def hand_levels(B, view, arm):
     return {int(lv): int(n) for lv, n in zip(*np.unique(r, return_counts=True))}
 
 
-def tones7(B, view, arm):
+def tones7(B, view, arm, far_own=False, far_match=False, min_step=0.0):
     """Pass 7: the hand's tones from the build's skin key, as consecutive levels down from the own hand's main level:
     lit = the lighter of the levels the own hand and its arm use most, mid / shadow / dark = one, two, three levels darker, hl = one lighter when
     the own hand or its arm uses it. Level 0 (on light skins nearly the line colour) only when the arm or hand uses it.
@@ -167,23 +167,44 @@ def tones7(B, view, arm):
     # lit: the lighter of the own hand's and the arm's main levels (a far hand mostly in shadow keeps the forearm's lit
     # tone at the wrist; an arm mostly in shadow keeps the own hand's)
     lit = max(max(hc, key=hc.get) if hc else 0, max(ac, key=ac.get) if ac else 0)
+    far = hp.side_of(view, arm) != hp.NEAR_SIDE[view]
+    if far and far_own and hc:                      # pass 7b: a far hand's base from its own hand alone
+        lit = max(hc, key=hc.get)
     floor = 0 if 0 in used else 1
     lit = max(lit, floor + 1)
     tones = {"lit": lit}
-    for name, dl in (("mid", 1), ("shadow", 2), ("dark", 3)):
-        if lit - dl >= floor:
-            tones[name] = lit - dl
+    kk = np.array(key, float)
+    lv, prev = lit, lit
+    for name in ("mid", "shadow", "dark"):          # one level down each, skipping a level too close to the last
+        lv -= 1
+        while min_step and lv >= floor and np.linalg.norm(kk[lv] - kk[prev]) < min_step:
+            lv -= 1
+        if lv < floor:
+            break
+        tones[name] = prev = lv
     if "shadow" not in tones:                       # always a shadow tone: the lowest usable level
         tones["shadow"] = tones.pop("mid", floor)
-    if lit + 1 < len(key) and lit + 1 in used:
+    if lit + 1 < len(key) and lit + 1 in used and np.linalg.norm(kk[lit + 1] - kk[lit]) >= min_step:
         tones["hl"] = lit + 1
     out = {k: list(key[lv]) for k, lv in tones.items()}
     lvls = sorted(set(tones.values()))
     out["levels"] = (tones["shadow"], lit, tones.get("hl", lit)) + tuple(lv for lv in lvls
                                                                        if lv not in (tones["shadow"], lit, tones.get("hl", lit)))
     out["tones"] = tones                            # which tones are real (_look7); "hl" below only feeds _shade
+    if far and far_match and hc:                    # pass 7b: _look7 sets its form thresholds to the own hand's shares
+        tot = sum(hc.values())
+        out["share"] = {k: sum(n for l, n in hc.items() if (l >= lv if k == "lit" else l == lv)) / tot
+                        for k, lv in tones.items() if k in ("lit", "mid")}
     out.setdefault("hl", out["lit"])
     return out
+
+
+def hand_tones(B, view, arm, tones, contrast=0.0, deep=False):
+    """A look's "tones" option: 3 (skin_cols), 7 (tones7) or a dict of tones7's pass 7b options (far_own, far_match,
+    min_step)."""
+    if isinstance(tones, dict):
+        return tones7(B, view, arm, **tones)
+    return tones7(B, view, arm) if tones == 7 else skin_cols(B, view, arm, contrast, deep)
 
 
 def band_of(rgba, key, levels, line):
@@ -292,6 +313,18 @@ HAND_LOOK7 = dict(HAND_LOOK6B, look5b=dict(hp.LOOK7), tones=7,
                          "elf.female": {"front_L": 20.0, "front_R": 20.0, "back_R": 20.0, "back_L": 20.0}})
 
 
+# pass 7b (work/review/2026-11-30-a11-hands-pass7, summary.png column "pass 7b"): elf.female's front near hand back on
+# pass 6b's view (roll 30 pitch -20; its sweep pick 45 / 20 left 14 px of finger lines at 1x), its other three views as
+# pass 7 (front far -15 / 20 and back far -90 / 20 show the fingers as a row, 6b's views a fist; back near is the same);
+# no mid-tone blotches (hp.LOOK7B); a ramp step under 18 RGB skipped (tones7 min_step: only halforc.male's levels 2 / 3,
+# 15 apart, the next smallest step of the three ramps is 21). Far hands keep pass 7's tone base: far_own / far_match
+# (far_tone_<build>.png) did not read closer to the own far hands (human.male's back far hand went dark and flipped at
+# the wrist; the rest barely changed)
+HAND_LOOK7B = dict(HAND_LOOK7, look5b=dict(hp.LOOK7B), tones=dict(min_step=18.0),
+                   roll=dict(HAND_LOOK7["roll"], **{"elf.female": dict(HAND_LOOK7["roll"]["elf.female"], front_L=30.0)}),
+                   pitch=dict(HAND_LOOK7["pitch"], **{"elf.female": dict(HAND_LOOK7["pitch"]["elf.female"], front_L=-20.0)}))
+
+
 def per_build(x, build):
     """A look value that may be given per build ({"<build>": v, "*": default}); other values as they are."""
     if isinstance(x, dict) and (build in x or "*" in x):
@@ -330,7 +363,7 @@ def generic_hands(B, raw, skin=True, wrist_blend=True, join=True, lw=HAND_LW, in
         for arm in ("armA", "armB"):
             m = hp.measure(B, v, arm)
             if skin:
-                m.update(tones7(B, v, arm) if tones == 7 else skin_cols(B, v, arm, contrast, deep))
+                m.update(hand_tones(B, v, arm, tones, contrast, deep))
             m["lw"] = max(1.5, lw * m["lw"])
             p, fp = by_hand(pose, v, m["side"]), by_hand(fit_pose, v, m["side"])
             m["pose"] = p

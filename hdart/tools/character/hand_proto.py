@@ -483,6 +483,12 @@ LOOK7 = dict(LOOK6B, look7=True, l7_lines=True, l7_form=True, l7_contact=True,
              l7_shadow_px=6.0,  # then the shadow tone out to this
              l7_median=5,       # the tone index's median filter (paint px, odd; 0 = off)
              l7_creases=False)  # the joint crease marks (_details): off, at 1x they were grey specks on the fingertips
+# pass 7b: LOOK7 without the mid-tone blotches on the back of the hand (mid_blotches: elf.female's front near hand, and
+# the diagonal mid stripes across the near hands' backs)
+LOOK7B = dict(LOOK7, l7_blotch=True,
+              l7_blotch_band=True,  # mid on the palm / back only as a band along the lines and the shadow side (the
+                                    # island rule alone kept the stripes: they touch a line somewhere)
+              l7_blotch_px=4.0)     # the band's width from a line (paint px; 6 brought back a patch by the knuckles)
 
 
 def line_scale(m, L):
@@ -760,6 +766,27 @@ def _median_idx(idx, body, size):
     return np.where(body, big, idx)
 
 
+def mid_blotches(idx, H, body, fid, lines, m, L):
+    """Pass 7b: the mid-tone (idx 2) islands on the palm / back of the hand (fid <= 1) that touch neither an inner line
+    (grown l7_blotch_px) nor the hand's shadow side (within speck_in x the wrist of the outline away from LIGHT) go to
+    lit (3): the blotches the form shading left in the middle of a lit back of the hand. Returns the new index."""
+    lxy = _unit([LIGHT[0], -LIGHT[1]])
+    shade_side = _smear(~H, lxy[0], lxy[1], L["speck_in"] * m["wrist"] * SS) & H
+    anchor = _dil(lines, L["l7_blotch_px"] * SS) | shade_side
+    mid = body & (idx == 2) & (fid <= 1)
+    if L.get("l7_blotch_band"):                         # mid only as a band along the lines and the shadow side
+        return np.where(mid & ~anchor, 3, idx)
+    small = mid[::SS, ::SS]
+    near = anchor[::SS, ::SS]
+    drop = np.zeros_like(small)
+    for c in _components(small):
+        xi, yi = c[:, 0].astype(int), c[:, 1].astype(int)
+        if not near[yi, xi].any():
+            drop[yi, xi] = True
+    big = np.repeat(np.repeat(drop, SS, 0), SS, 1)[:H.shape[0], :H.shape[1]]
+    return np.where(_dil(big, SS) & mid, 3, idx)
+
+
 def _look7(img, H, NH, ZH, along, F, m, cols, L, gap, fid, D=None, K=None, dbg=None):
     """Pass 7 (LOOK7) on a toon image (in place, SS grid; _shade has drawn the fill, the details and the outline): the
     fill redone in up to five tones (TONES7 in cols, missing ones fall to the next), the details redrawn, then the inner
@@ -781,6 +808,12 @@ def _look7(img, H, NH, ZH, along, F, m, cols, L, gap, fid, D=None, K=None, dbg=N
     sc = line_scale(m, L)
     # --- the fill
     th_hl, th_lit, th_mid = L["l7_th"]
+    if cols.get("share") and body.any():               # pass 7b far hands: the own hand's lit / mid shares of the fill
+        f_lit = cols["share"].get("lit", 0.5); f_mid = cols["share"].get("mid", 0.0)
+        dq = d[body & (fid <= 1)] if (body & (fid <= 1)).any() else d[body]
+        th_lit = float(np.quantile(dq, float(np.clip(1 - f_lit, 0, 1))))
+        th_mid = float(np.quantile(dq, float(np.clip(1 - f_lit - f_mid, 0, 1))))
+        th_hl = max(th_hl, th_lit)
     if L.get("l7_form", True):
         idx = np.where(d > th_lit, 3, np.where(d > th_mid, 2, 1)).astype(np.int16)
         if "hl" in have:
@@ -819,6 +852,8 @@ def _look7(img, H, NH, ZH, along, F, m, cols, L, gap, fid, D=None, K=None, dbg=N
     run = line_runons(ff, H, fid, along, F["t"], L["l7_ext_px"] * SS, w) if L.get("l7_lines", True) else np.zeros_like(H)
     allseed = seeds | pl
     lines = (_dil(allseed, max(0.0, w / 2 - 0.5)) | run) & body
+    if L.get("l7_blotch"):                              # pass 7b: mid islands on the palm / back of the hand go to lit
+        idx = mid_blotches(idx, H, body, fid, lines, m, L)
     # --- contact shadow: on the farther surface (the seed's own id) along every line, and in the closed gaps
     if L.get("l7_contact", True):
         dk = np.zeros_like(H); shb = np.zeros_like(H)
