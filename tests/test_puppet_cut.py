@@ -271,7 +271,9 @@ for cv in (cut, c2):
     ys_, xs_ = np.nonzero(cv.own["torso"]); zt = xs_ + 1j * ys_
     for k in ("legA", "legB"):
         p = Jc(f"{k}.pivot"); nrm = unit(p - cr) * 1j; nrm = nrm if ((Jc(f"{k}.mid") - p) * np.conj(nrm)).real >= 0 else -nrm
-        z = zt[(((zt - p) * np.conj(nrm)).real > 1.5) & (np.abs(zt - p) > cv.V["discs"][k]["R"] * S + 1)]
+        side = ((zt - cr) * np.conj(dn)).imag * ((p - cr) * np.conj(dn)).imag > 0   # (that leg's side of the crotch;
+        ahead = ((zt - p) * np.conj(Jc(f"{k}.mid") - p)).real >= 0   # behind the pivot: the outer hip, A11.18's arc)
+        z = zt[(((zt - p) * np.conj(nrm)).real > 1.5) & (np.abs(zt - p) > cv.V["discs"][k]["R"] * S + 1) & side & ahead]
         assert not ((((z - cr) * np.conj(dn)).real > 1).any()), (k, int(((((z - cr) * np.conj(dn)).real > 1)).sum()))
     o = pc.orphans(cv); assert not any(d["spur"] or d["island"] for d in o.values()), {n: d for n, d in o.items() if d["spur"] or d["island"]}
 

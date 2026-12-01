@@ -892,7 +892,8 @@ def round_joints(V: dict, order, lab: np.ndarray, fg: np.ndarray, rgb: np.ndarra
     """(lab, discs) with the shoulders and hips cut round (see above). Per root joint k: the disc's radius is the
     pivot's distance to the background less the line (kept within DISC_RANGE x R); the part on top owns the figure in
     it, the other continues under it. Hips: the thigh's pixels outside the disc behind its pivot (the outer hip) or past
-    the disc on the body's side of the bone (the crotch) go to the torso, within DISC_BEHIND radii. Shoulders:
+    the disc on the body's side of the bone (the crotch) go to the torso, within DISC_BEHIND radii, the crotch's
+    never below the crotch (the thigh's inner side stays the thigh's: no strip of it hangs from the crotch). Shoulders:
     _arm_border decides torso against arm; a far arm's disc reaches the silhouette (its ball's outline). Only the limb's
     and the torso's pixels change hands (hair over a shoulder stays the head's). discs: {k: {"c": canvas complex, "R":
     px, "over", "under": the part continuing under the disc, "u": bone direction, "spine": the body's side;
@@ -916,7 +917,8 @@ def round_joints(V: dict, order, lab: np.ndarray, fg: np.ndarray, rgb: np.ndarra
             extra["line"] = _arm_border(lab, order, V, k, p, R, i < ti, rgb, fg, lw, line)
         else:   # past the disc on the body's side of the bone, not below the crotch (down the spine): the crotch (the
             # bone cost gives the thigh body there; turning, it would leave a hole). Below the crotch it is the thigh's
-            # inner side: a strip of it on the torso stayed hanging from the crotch as the thigh swung away
+            # inner side: a strip of it on the torso stayed hanging from the crotch as the thigh swung away. Behind
+            # the pivot stays the torso's (A11.18: a thigh on top ends in its disc's round arc there)
             cr = complex(*(rig.joint(V, "crotch") * S))
             down = _unit(complex(*(rig.joint(V, "pelvis") * S)) - complex(*(rig.joint(V, "neck") * S)))
             inner = (q.imag * spine > R) & (((P - cr) * np.conj(down)).real <= 0)
