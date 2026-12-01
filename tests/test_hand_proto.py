@@ -113,3 +113,29 @@ def test_finger_lines_drop_short_pieces():
     H, N, Z, fid = _two_fingers((30, 32))
     assert hp.finger_lines(H, N, Z, fid, min_px=0).any()
     assert not hp.finger_lines(H, N, Z, fid, min_px=3.0).any()          # a half paint px break: dropped
+
+
+def test_finger_lines_ff_line_the_whole_boundary_between_two_fingers():
+    """Pass 6b (LOOK6B fid_ff): two of the four fingers meeting is a line along the whole boundary, even on the smooth
+    part; the palm against a finger still gets none, and the boundary column is still the only place lines go."""
+    H, N, Z, fid = _two_fingers((30, 60))
+    L = hp.finger_lines(H, N, Z, fid, min_px=0, ff=True)
+    ys, xs = np.nonzero(L)
+    assert ys.min() < 8 and ys.max() >= 56                                     # the whole length, not just the gap
+    assert set(np.unique(xs).tolist()) <= set(range(24 - hp.SS, 24 + hp.SS))
+    palm = fid.copy(); palm[:, 8:24] = 0
+    smooth = np.zeros_like(N); smooth[..., 2] = 1.0
+    assert not hp.finger_lines(H, smooth, Z, palm, min_px=0, ff=True).any()   # palm | finger, smooth: no line
+
+
+def test_shadow_specks_drop_islands_keep_the_band():
+    sh = np.array([100.0, 80.0, 70.0]); lit = np.array([200.0, 170.0, 150.0])
+    h = w = 96
+    img = np.zeros((h, w, 4), np.float32); img[..., :3] = lit
+    body = np.zeros((h, w), bool); body[8:88, 8:88] = True
+    anchor = body & ~hp._ero(body, 4)                     # the outline
+    img[40:52, 40:52, :3] = sh                            # an island in the middle
+    img[12:80, 12:20, :3] = sh                            # a band along the edge
+    spk = hp.shadow_specks(img, body, sh, anchor)
+    assert spk[44, 44] and spk[40:52, 40:52].all()
+    assert not spk[12:80, 12:20].any()

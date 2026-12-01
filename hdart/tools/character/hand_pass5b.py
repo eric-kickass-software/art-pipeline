@@ -38,7 +38,8 @@ def generic(B, var, look):
     """generic_hands for a look (hw.HAND_LOOK* dict) on build B and variant var (None: var_for)."""
     look = dict(hw.HAND_LOOK4, **look)
     var = var or var_for(B["build"], look)
-    raw = hw.relaxed_raw(var, hw.per_build(look.get("roll"), B["build"]), look["pose"])
+    raw = hw.relaxed_raw(var, hw.per_build(look.get("roll"), B["build"]), look["pose"],
+                         hw.per_build(look.get("pitch"), B["build"]))
     return hw.generic_hands(B, raw, **{k: look[k] for k in hw.LOOK_KEYS})
 
 

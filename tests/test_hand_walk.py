@@ -202,3 +202,28 @@ def test_relaxed_curl_pose_and_look6():
     assert hw.by_hand(L6["pose"], "front", "L") == hw.by_hand(L6["pose"], "front", "R") == "relaxed_curl"
     assert L6["look5b"]["fid"] and not hp.LOOK5C.get("fid") and not hw.HAND_LOOK5C["look5b"].get("fid")
     assert {"front_L", "front_R", "back_L", "back_R"} <= set(L6["roll"])
+
+
+def test_relaxed_hang_pose_and_look6b():
+    """Pass 6b: relaxed_hang sits between relaxed_open and relaxed_curl, the bend mostly in the middle joint (the
+    fingers stay long), the thumb less flexed than relaxed_curl's; HAND_LOOK6B draws it on both hands with a roll and
+    pitch per view and side, the finger lines kept whole and no shadow islands."""
+    meta = hp.mpfb_meta()
+    pd = meta["pose_def"]
+    assert "relaxed_hang" in meta["poses"]
+    flex = lambda p, f: sum(j[0] for j in pd[p][f])
+    for f in ("index", "middle", "ring", "pinky"):
+        assert flex("relaxed_open", f) < flex("relaxed_hang", f) < flex("relaxed_curl", f)
+        assert pd["relaxed_hang"][f][1][0] > pd["relaxed_hang"][f][0][0]       # middle joint > knuckle
+    assert flex("relaxed_hang", "thumb") < flex("relaxed_curl", "thumb")
+    L = hw.HAND_LOOK6B
+    assert hw.by_hand(L["pose"], "front", "L") == hw.by_hand(L["pose"], "back", "L") == "relaxed_hang"
+    assert L["look5b"]["fid_ff"] and L["look5b"]["speck"] and not hw.HAND_LOOK6["look5b"].get("fid_ff")
+    for b in hw.CIDS:
+        assert {"front_L", "front_R", "back_L", "back_R"} <= set(hw.per_build(L["roll"], b))
+        assert {"front_L", "front_R", "back_L", "back_R"} <= set(hw.per_build(L["pitch"], b))
+
+
+def test_relaxed_jobs_pitch_per_view_and_side():
+    js = {j["name"]: j["pitch"] for j in hw.relaxed_jobs({"front_L": 45}, pitch={"front_L": 20, "back_R": -20})}
+    assert js["front_relaxed_L"] == 20 and js["back_relaxed_R"] == -20 and js["front_relaxed_R"] == 0

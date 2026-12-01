@@ -77,11 +77,19 @@ POSE_DEF = {
     "relaxed_curl": {"index": [(22, 4), (32, 0), (16, 0)], "middle": [(27, 0), (38, 0), (19, 0)],
                      "ring": [(32, -3), (44, 0), (22, 0)], "pinky": [(37, -6), (50, 0), (25, 0)],
                      "thumb": [(12, 2), (14, 0), (16, 0)]},
+    # pass 6b: relaxed_curl was a claw at puppet size (the tips curled under, short fingers). About 40 % of the way from
+    # relaxed_open to it, the bend mostly in the middle joint and little at the knuckle (the fingers stay long in the
+    # picture), a small fan so each gap shows, the thumb lying along the side of the palm (no C-shaped hole). Tried
+    # beside it on human.male's sweeps: knuckle 14-18 / middle 30-36 (scored higher on 3 of 4 hands, the fingers
+    # shorter by eye) and knuckle 8-12 / middle 20-26 with the thumb out 16 (lower on all four)
+    "relaxed_hang": {"index": [(11, 3), (24, 0), (13, 0)], "middle": [(12, 0), (26, 0), (14, 0)],
+                     "ring": [(13, -2), (28, 0), (15, 0)], "pinky": [(15, -4), (30, 0), (16, 0)],
+                     "thumb": [(4, 10), (6, 0), (8, 0)]},
     "loose_fist": {"index": [(58, 0), (72, 0), (38, 0)], "middle": [(60, 0), (75, 0), (40, 0)],
                    "ring": [(62, 0), (77, 0), (40, 0)], "pinky": [(64, 0), (78, 0), (42, 0)],
                    "thumb": [(22, -10), (20, 0), (18, 0)]},
 }
-SIMPLE_POSES = ("relaxed", "relaxed_open", "relaxed_curl", "loose_fist")    # plain rotations (no solver), rewritten by --poses-only
+SIMPLE_POSES = ("relaxed", "relaxed_open", "relaxed_curl", "relaxed_hang", "loose_fist")    # plain rotations (no solver), rewritten by --poses-only
 GRIP = dict(r=0.075, axis=(1.0, 0.0, 0.22), length=1.7, gap=0.01)   # model space (u, v, w), u toward the thumb
 
 # Pass 3: grip types from reference (work/review/2026-11-30-a11-hands-grips/grip_notes.md). Per type:

@@ -51,23 +51,25 @@ def pose_tag(pose):
     return "" if pose == "relaxed" else f"_{pose}"
 
 
-def relaxed_jobs(roll=None, pose="relaxed"):
+def relaxed_jobs(roll=None, pose="relaxed", pitch=None):
     """The relaxed renders, both views and sides; roll: {"<view>_<side>": forearm roll (deg, hand_model roll_pitch)},
     missing = 0 (pass 4: no roll). pose (pass 5b): another plain pose of hands_mpfb.json (relaxed_open, loose_fist),
     rendered beside the relaxed one (generic_hands may fit on the relaxed render); pass 5c: {"near": a, "far": b}, a
-    pose per hand (by_hand)."""
-    roll = roll or {}
+    pose per hand (by_hand). pitch (pass 6b): {"<view>_<side>": forearm raised forward (deg)}, missing = 0."""
+    roll = roll or {}; pitch = pitch or {}
     return [dict(name=f"{v}_{p}_{s}", pose=p, side=s, az=hp.CAMS[v][0], el=hp.CAMS[v][1],
-                 roll=float(roll.get(f"{v}_{s}", 0.0)))
+                 roll=float(roll.get(f"{v}_{s}", 0.0)), pitch=float(pitch.get(f"{v}_{s}", 0.0)))
             for v in hp.CAMS for s in "LR" for p in dict.fromkeys(("relaxed", by_hand(pose, v, s)))]
 
 
-def relaxed_raw(var, roll=None, pose="relaxed"):
-    """The relaxed (+ `pose`) renders of a variant (cached; one folder per roll set and pose)."""
+def relaxed_raw(var, roll=None, pose="relaxed", pitch=None):
+    """The relaxed (+ `pose`) renders of a variant (cached; one folder per roll set, pitch set and pose)."""
     roll = {k: r for k, r in (roll or {}).items() if r}
-    tag = var + pose_tag(pose) + "".join(f"_{k}{int(r)}" for k, r in sorted(roll.items()))
+    pitch = {k: r for k, r in (pitch or {}).items() if r}
+    tag = (var + pose_tag(pose) + "".join(f"_{k}{int(r)}" for k, r in sorted(roll.items()))
+           + "".join(f"_p{k}{int(r)}" for k, r in sorted(pitch.items())))
     raw = cache_dir() / "mpfb" / tag
-    hp.render_passes(raw, jobs=relaxed_jobs(roll, pose), model="mpfb", variant=var, handle=hp.GRIP_MODE)
+    hp.render_passes(raw, jobs=relaxed_jobs(roll, pose, pitch), model="mpfb", variant=var, handle=hp.GRIP_MODE)
     return raw
 
 
@@ -221,6 +223,13 @@ HAND_LOOK5C = dict(HAND_LOOK5B_OPEN, pose={"near": "relaxed_open", "far": "loose
 HAND_LOOK6 = dict(HAND_LOOK5C, pose="relaxed_curl", fit_pose="relaxed_curl", look5b=dict(hp.LOOK6),
                   roll={"front_L": 30.0, "back_R": -30.0, "front_R": -30.0, "back_L": 60.0})  # sweep_relaxed_curl_*.png
 # (front far at 60: the thumb tip meets the index and leaves a ring; at -30 the curled fingers show as a row)
+# pass 6b (work/review/2026-11-30-a11-hands-pass6b): both hands relaxed_hang (a relaxed hand, the fingers long and
+# gently curved), the view per build and hand fitted to the own hand's mask (hand_pass6b sweep_*.png: roll and pitch),
+# the four fingers' boundaries always lined and no shadow islands (hp.LOOK6B)
+HAND_LOOK6B = dict(HAND_LOOK6, pose="relaxed_hang", fit_pose="relaxed_hang", look5b=dict(hp.LOOK6B),
+                   # near hands: front_L, back_R; far hands: front_R, back_L
+                   roll={"*": {"front_L": 45.0, "front_R": -30.0, "back_R": -30.0, "back_L": 30.0}},
+                   pitch={"*": {"front_L": 0.0, "front_R": -20.0, "back_R": 20.0, "back_L": 0.0}})
 
 
 def per_build(x, build):
@@ -421,7 +430,7 @@ def run_walk(build, meta, out, look=None, tag="", ramp=True):
     if want:
         var = vinfo["variant"] = want
     roll = per_build(look.get("roll"), build)
-    raw = relaxed_raw(var, roll, look.get("pose", "relaxed"))
+    raw = relaxed_raw(var, roll, look.get("pose", "relaxed"), per_build(look.get("pitch"), build))
     G = generic_hands(B, raw, **{k: look[k] for k in LOOK_KEYS})
     nums = dict(candidate=B["d"].name, roll=roll, **vinfo)
     for v in hp.CAMS:

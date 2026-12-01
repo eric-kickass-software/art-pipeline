@@ -64,7 +64,8 @@ def lines_rows(B, var, look, title):
     """One sheet row for a look: per hand (front near / far, back near / far) the toon at 4x and its line sources."""
     dbg = {}
     look = dict(hw.HAND_LOOK4, **look)
-    raw = hw.relaxed_raw(var, hw.per_build(look.get("roll"), B["build"]), look["pose"])
+    raw = hw.relaxed_raw(var, hw.per_build(look.get("roll"), B["build"]), look["pose"],
+                         hw.per_build(look.get("pitch"), B["build"]))
     hw.generic_hands(B, raw, dbg=dbg, **{k: look[k] for k in hw.LOOK_KEYS})
     ims, labs = [], []
     for view, arm, hand in h5b.ARMS:

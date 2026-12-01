@@ -456,6 +456,13 @@ LOOK6 = dict(LOOK5C, fid=True,
              fid_min=3.0,       # line pieces shorter than this (paint px) are dropped
              fid_palm=False)    # lines between the palm and the four fingers too (off: a curled finger over the palm
                                 # got a loop round it; the thumb against the palm keeps its line either way)
+# pass 6b: a boundary between two of the four fingers seen in the picture is a real boundary: drawn along its whole
+# visible length even where the normal / depth break is weak (pass 6 lost most of them at puppet size); shadow patches
+# that touch neither the outline nor a finger line / band (the dark blot on the back of the far hand) go back to lit
+LOOK6B = dict(LOOK6, fid_ff=True, speck=True, gap_px=10.0,
+              speck_in=0.18)    # and shadow on the palm / back of the hand farther than this x the wrist width from the
+                                # outline on the side away from the light goes too (the hollow by the thumb's root: an
+                                # island joined to the edge on the lit side)
 
 
 def line_scale(m, L):
@@ -533,13 +540,26 @@ def _look5b(img, H, NH, ZH, along, F, m, cols, L, gap=None, dbg=None, fid=None):
     w = L["fing_px"] * SS * sc
     far = L["far_px"] * SS * sc
     if L.get("fid") and fid is not None:                    # pass 6: lines on the render's finger boundaries
-        seeds = finger_lines(H, NH, ZH, fid, gap, L["fid_dot"], L["fid_step"], L["fid_min"], L.get("fid_palm", False))
+        seeds = finger_lines(H, NH, ZH, fid, gap, L["fid_dot"], L["fid_step"], L["fid_min"], L.get("fid_palm", False),
+                             ff=L.get("fid_ff", False))
         lines = _dil(seeds, max(0.0, w / 2 - 0.5)) & body
         band = np.zeros_like(H)
         for i in np.unique(fid[seeds]):                      # the shadow band: on the farther finger, within its id
             band |= _dil(seeds & (fid == i), far) & (fid == i)
         band &= body & ~lines
         img[band, :3] = sh
+        if L.get("speck"):                                  # pass 6b: isolated shadow patches back to lit
+            free = body & ~band & ~lines
+            # the palm / back of the hand, except within speck_in x the wrist of the outline on the side away from the
+            # light (the far side's shadow band); the hollow by the thumb's root lies toward the light: it goes
+            r_in = L["speck_in"] * m["wrist"] * SS
+            deep = ~_smear(~H, lxy[0], lxy[1], r_in) & (fid <= 1)      # palm and thumb (its root fills the hollow)
+            spk = free & deep & (np.abs(img[..., :3] - sh).sum(-1) < 1)
+            img[spk, :3] = lit
+            spk |= shadow_specks(img, free, sh, isline)
+            img[spk, :3] = lit
+            if dbg is not None:
+                dbg["speck"] = spk
         img[lines, :3] = sh * (1 - L["fing_mix"]) + line * L["fing_mix"]
         if dbg is not None:
             dbg.update(finger=lines, band=band, gap=gap if gap is not None else np.zeros_like(H))
@@ -598,7 +618,26 @@ def _components(mask):
     return comps
 
 
-def finger_lines(H, NH, ZH, fid, gap=None, dot=0.8, step=0.02, min_px=3.0, palm=False):
+def shadow_specks(img, body, sh, anchor):
+    """Pass 6b: the shadow-coloured patches of a toon image (SS grid, within `body`) that touch nothing in `anchor`:
+    shadow islands in the middle of a lit surface (the blot in the hollow of the far hand's palm / back). _look5b passes
+    body without the finger lines and their bands (they stay) and the outline as the anchor, so the shadow along the far
+    side of the hand stays. Returns their mask (SS grid)."""
+    S = body & (np.abs(img[..., :3] - sh).sum(-1) < 1)
+    if not S.any():
+        return S
+    small = S[::SS, ::SS]
+    near = _dil(anchor, 1.5 * SS)[::SS, ::SS]
+    drop = np.zeros_like(small)
+    for c in _components(small):
+        xi, yi = c[:, 0].astype(int), c[:, 1].astype(int)
+        if not near[yi, xi].any():
+            drop[yi, xi] = True
+    big = np.repeat(np.repeat(drop, SS, 0), SS, 1)[:S.shape[0], :S.shape[1]]
+    return _dil(big, SS) & S
+
+
+def finger_lines(H, NH, ZH, fid, gap=None, dot=0.8, step=0.02, min_px=3.0, palm=False, ff=False):
     """Pass 6: the seed pixels (SS grid) of the lines between fingers, from the render's finger ids (passes()["f"]):
     two hand pixels SS/2 apart with different ids (a finger and the next one, or a finger and the palm) where the
     surface really breaks: the normals turn (cos < dot), the depth steps (> step), or one of them is a closed gap
@@ -616,6 +655,8 @@ def finger_lines(H, NH, ZH, fid, gap=None, dot=0.8, step=0.02, min_px=3.0, palm=
         if not palm:                                        # no palm | finger lines (the thumb keeps its own)
             pair &= ~(((fid[a] == 0) & (fid[b] >= 2)) | ((fid[b] == 0) & (fid[a] >= 2)))
         brk = ((NH[a] * NH[b]).sum(-1) < dot) | (np.abs(ZH[a] - ZH[b]) > step) | gap[a] | gap[b]
+        if ff:                                              # pass 6b: two of the four fingers meet: always a line
+            brk |= (fid[a] >= 2) & (fid[b] >= 2)
         hit = pair & brk
         far_a = ZH[a] >= ZH[b]
         out[a] |= hit & far_a
