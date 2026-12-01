@@ -144,6 +144,48 @@ def skin_cols(B, view, arm, min_contrast=0.0, deep=False):
     return dict(levels=(sh, lit, hl), shadow=list(key[sh]), lit=list(key[lit]), hl=list(key[hl]))
 
 
+HAND_SHARE7 = 0.03      # pass 7: a level counts as used by the own hand from this share of its skin pixels
+
+
+def hand_levels(B, view, arm):
+    """{level: pixel count} of the figure's own hand band alone (skin only)."""
+    a = np.asarray(Image.open(B["d"] / "bands" / view / f"{arm}.hand.png").convert("RGBA"))
+    r = a[..., 0][(a[..., 3] > 127) & (a[..., 0] != NOT_SKIN)]
+    return {int(lv): int(n) for lv, n in zip(*np.unique(r, return_counts=True))}
+
+
+def tones7(B, view, arm):
+    """Pass 7: the hand's tones from the build's skin key, as consecutive levels down from the own hand's main level:
+    lit = the lighter of the levels the own hand and its arm use most, mid / shadow / dark = one, two, three levels darker, hl = one lighter when
+    the own hand or its arm uses it. Level 0 (on light skins nearly the line colour) only when the arm or hand uses it.
+    Returns skin_cols' dict with the tones present ("mid", "dark" may be missing: _look7 falls back) and every level in
+    "levels" (lit's first three as skin_cols: shadow, lit, hl)."""
+    key = skin_key(B)
+    hc, ac = hand_levels(B, view, arm), arm_levels(B, view, arm)
+    tot_h, tot_a = sum(hc.values()) or 1, sum(ac.values()) or 1
+    used = {lv for lv, n in hc.items() if n / tot_h >= HAND_SHARE7} | {lv for lv, n in ac.items() if n / tot_a >= LEVEL_SHARE}
+    # lit: the lighter of the own hand's and the arm's main levels (a far hand mostly in shadow keeps the forearm's lit
+    # tone at the wrist; an arm mostly in shadow keeps the own hand's)
+    lit = max(max(hc, key=hc.get) if hc else 0, max(ac, key=ac.get) if ac else 0)
+    floor = 0 if 0 in used else 1
+    lit = max(lit, floor + 1)
+    tones = {"lit": lit}
+    for name, dl in (("mid", 1), ("shadow", 2), ("dark", 3)):
+        if lit - dl >= floor:
+            tones[name] = lit - dl
+    if "shadow" not in tones:                       # always a shadow tone: the lowest usable level
+        tones["shadow"] = tones.pop("mid", floor)
+    if lit + 1 < len(key) and lit + 1 in used:
+        tones["hl"] = lit + 1
+    out = {k: list(key[lv]) for k, lv in tones.items()}
+    lvls = sorted(set(tones.values()))
+    out["levels"] = (tones["shadow"], lit, tones.get("hl", lit)) + tuple(lv for lv in lvls
+                                                                       if lv not in (tones["shadow"], lit, tones.get("hl", lit)))
+    out["tones"] = tones                            # which tones are real (_look7); "hl" below only feeds _shade
+    out.setdefault("hl", out["lit"])
+    return out
+
+
 def band_of(rgba, key, levels, line):
     """The swapped hand's band image (R = level, NOT_SKIN for the outline; A = coverage) from its toon colours: each
     pixel takes the nearest of its tones (the levels it was shaded in, and the line). The toon draws only those
@@ -197,8 +239,8 @@ HAND_LW = 0.65          # the hand's line width x the arm's: the figures draw th
 TRIM = 2.0             # forearm pixels farther than this past its cut (the figure's line running on into the hand) go
 # the generic hand's settings per pass (run_walk(look=...)): pass 4 as shipped, pass 5a after the side-by-side
 HAND_LOOK4 = dict(roll=None, variant=None, lw=HAND_LW, inner=hp.INNER_LW, valley=hp.VALLEY, trim=TRIM, contrast=0.0,
-                  pose="relaxed", fit_pose="relaxed", across=1.0, look5b=None, deep=False)
-LOOK_KEYS = ("lw", "inner", "valley", "trim", "contrast", "pose", "fit_pose", "across", "look5b", "deep")   # generic_hands options
+                  pose="relaxed", fit_pose="relaxed", across=1.0, look5b=None, deep=False, tones=3)
+LOOK_KEYS = ("lw", "inner", "valley", "trim", "contrast", "pose", "fit_pose", "across", "look5b", "deep", "tones")   # generic_hands options
 # pass 5a (sheets in work/review/2026-11-30-a11-hands-pass5): the relaxed hand seen edge-on from the front camera was
 # the main loss (the four fingers stacked behind each other: rolls_<build>.png), then the half-orc's near-equal shadow
 # and lit levels and the inner lines that vanish at puppet size
@@ -235,6 +277,9 @@ HAND_LOOK6B = dict(HAND_LOOK6, pose="relaxed_hang", fit_pose="relaxed_hang", loo
                          "halforc.male": {"front_L": 45.0, "front_R": -30.0, "back_R": -30.0, "back_L": 75.0}},
                    pitch={"*": {"front_L": -20.0, "front_R": -20.0, "back_R": 20.0, "back_L": 0.0},
                           "halforc.male": {"front_L": -20.0, "front_R": 0.0, "back_R": 20.0, "back_L": 20.0}})
+# pass 7 (work/review/2026-11-30-a11-hands-pass7): pass 6b's pose and views (elf.female's own sweep, see hand_pass7),
+# the fingers outlined one by one and the fill in up to five tones of the ramp (hp.LOOK7, tones7)
+HAND_LOOK7 = dict(HAND_LOOK6B, look5b=dict(hp.LOOK7), tones=7)
 
 
 def per_build(x, build):
@@ -258,7 +303,7 @@ def keep_mask(lower, line):
 
 def generic_hands(B, raw, skin=True, wrist_blend=True, join=True, lw=HAND_LW, inner=hp.INNER_LW, valley=hp.VALLEY,
                   trim=TRIM, contrast=0.0, pose="relaxed", fit_pose="relaxed", across=1.0, look5b=None, deep=False,
-                  dbg=None):
+                  tones=3, dbg=None):
     """{view: dict(hands={part: rgba}, bands={part: band}, info={arm: ...})}: both hands of each view swapped for the
     relaxed generic hand, fitted to the template's wrist (hand_proto.fit) and toon-shaded.
     lw: the hand's line width x the arm's; inner, valley: hp.toon's inner-line width and groove lines; trim: TRIM;
@@ -275,7 +320,7 @@ def generic_hands(B, raw, skin=True, wrist_blend=True, join=True, lw=HAND_LW, in
         for arm in ("armA", "armB"):
             m = hp.measure(B, v, arm)
             if skin:
-                m.update(skin_cols(B, v, arm, contrast, deep))
+                m.update(tones7(B, v, arm) if tones == 7 else skin_cols(B, v, arm, contrast, deep))
             m["lw"] = max(1.5, lw * m["lw"])
             p, fp = by_hand(pose, v, m["side"]), by_hand(fit_pose, v, m["side"])
             m["pose"] = p

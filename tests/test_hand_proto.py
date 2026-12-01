@@ -139,3 +139,27 @@ def test_shadow_specks_drop_islands_keep_the_band():
     spk = hp.shadow_specks(img, body, sh, anchor)
     assert spk[44, 44] and spk[40:52, 40:52].all()
     assert not spk[12:80, 12:20].any()
+
+
+def test_palm_lines_only_where_the_surface_steps():
+    """Pass 7 (palm_lines): a finger over the palm gets a line on the palm side of a depth step, none on a smooth join."""
+    H, N, Z, fid = _two_fingers((30, 60))
+    fid = fid.copy(); fid[:, :24] = 0                     # the left finger becomes palm
+    smooth = np.zeros_like(N); smooth[..., 2] = 1.0
+    flat = np.zeros_like(Z)
+    assert not hp.palm_lines(H, smooth, flat, fid, 0.55, 0.03).any()
+    step = np.where(fid == 0, 0.2, 0.0)                   # the palm farther than the finger
+    L = hp.palm_lines(H, smooth, step, fid, 0.55, 0.03)
+    assert L.any() and (fid[L] == 0).all()                # drawn on the farther surface: the palm
+
+
+def test_median_idx_removes_slivers_keeps_bands():
+    """Pass 7: the tone index's median drops a 1 px sliver and keeps a band several px wide."""
+    s = hp.SS
+    idx = np.full((40 * s, 40 * s), 3, np.int16)
+    body = np.ones_like(idx, bool)
+    idx[:, 10 * s:11 * s] = 1                             # a 1 paint px sliver
+    idx[:, 25 * s:32 * s] = 1                             # a 7 paint px band
+    out = hp._median_idx(idx, body, 5)
+    assert (out[:, 10 * s:11 * s] == 3).all()
+    assert (out[5 * s:35 * s, 27 * s:30 * s] == 1).all()

@@ -463,6 +463,26 @@ LOOK6B = dict(LOOK6, fid_ff=True, speck=True, gap_px=10.0,
               speck_in=0.18)    # and shadow on the palm / back of the hand farther than this x the wrist width from the
                                 # outline on the side away from the light goes too (the hollow by the thumb's root: an
                                 # island joined to the edge on the lit side)
+# pass 7: depth by line and shade (_look7). Every finger outlined as its own shape (finger | finger always, finger | palm
+# where the surface really steps or turns, each line run on a little past its knuckle-side end onto the back of the hand,
+# tapering), and the fill in up to five tones of the build's ramp (cols "hl" / "lit" / "mid" / "shadow" / "dark", from
+# hand_walk.tones7): the form by N . LIGHT, each finger's shadow side and the curled-under parts one tone darker, a dark
+# contact band on the farther surface along every line, and a median over the tone index so no band is thinner than about
+# 2 puppet px. The l7_* switches build the step sheet (lines, form, contact). Widths in paint px.
+LOOK7 = dict(LOOK6B, look7=True, l7_lines=True, l7_form=True, l7_contact=True,
+             l7_th=(0.85, 0.5, 0.2),    # N . LIGHT above these: hl, lit, mid (else shadow)
+             l7_fing_th=0.65,   # fingers: their shadow side goes one tone down below this (each finger a rounded form)
+             l7_under_nz=0.35,  # finger pixels turning away from the camera (normal z below this) ...
+             l7_palmar=True,    # ... or seen from the palm side (the d pass) go one tone down (the curled-under parts)
+             l7_palm_dot=0.55,  # finger | palm lines: only where the normals turn this much (cos) ...
+             l7_palm_step=0.03, # ... or the depth steps this much (hand lengths)
+             l7_line_px=3.0,    # inner line width (the own hands' inner lines: about 2 paint px, line colour)
+             l7_line_min=2.6,   # never thinner than this on a slender hand (line_scale)
+             l7_ext_px=12.0,    # the run-on past the knuckle-side end of a finger | finger line, tapering out
+             l7_dark_px=2.5,    # the contact band (dark tone) along each line, on the farther surface
+             l7_shadow_px=6.0,  # then the shadow tone out to this
+             l7_median=5,       # the tone index's median filter (paint px, odd; 0 = off)
+             l7_creases=False)  # the joint crease marks (_details): off, at 1x they were grey specks on the fingertips
 
 
 def line_scale(m, L):
@@ -673,6 +693,165 @@ def finger_lines(H, NH, ZH, fid, gap=None, dot=0.8, step=0.02, min_px=3.0, palm=
     return out
 
 
+TONES7 = ("dark", "shadow", "mid", "lit", "hl")
+
+
+def palm_lines(H, NH, ZH, fid, dot, step):
+    """Pass 7: the finger | palm seeds (SS grid) where the surface really breaks (normals turn below `dot` or the depth
+    steps over `step`); the farther pixel is marked, so the finger in front keeps its shape and the line lies on the
+    palm / back of the hand beside it."""
+    k = max(1, SS // 2)
+    out = np.zeros_like(H)
+    for ax in (0, 1):
+        sl_a = [slice(None)] * 2; sl_b = [slice(None)] * 2
+        sl_a[ax] = slice(0, -k); sl_b[ax] = slice(k, None)
+        a, b = tuple(sl_a), tuple(sl_b)
+        pair = H[a] & H[b] & (((fid[a] == 0) & (fid[b] >= 2)) | ((fid[b] == 0) & (fid[a] >= 2)))
+        brk = ((NH[a] * NH[b]).sum(-1) < dot) | (np.abs(ZH[a] - ZH[b]) > step)
+        hit = pair & brk
+        far_a = ZH[a] >= ZH[b]
+        out[a] |= hit & far_a
+        out[b] |= hit & ~far_a
+    return out
+
+
+def line_runons(seeds, H, fid, along, t, ext_ss, w_ss):
+    """Pass 7: each finger | finger line (seed components, SS grid) run on past its knuckle-side end (the end nearest the
+    wrist) by ext_ss along the line's own direction bent toward the wrist, onto the palm / back of the hand only
+    (fid 0), tapering from w_ss to nothing. Only ends that reach the palm get one. Returns the run-on mask (SS grid)."""
+    out = np.zeros_like(H)
+    if ext_ss <= 0 or not seeds.any():
+        return out
+    small = _dil(seeds, 1)[::SS, ::SS]
+    al = along[::SS, ::SS]
+    palm = (fid == 0) & H
+    palm_s = _dil(palm, SS * 1.5)[::SS, ::SS]
+    t = np.asarray(t, float)
+    for c in _components(small):
+        if len(c) < 3:
+            continue
+        xi, yi = c[:, 0].astype(int), c[:, 1].astype(int)
+        e = c[np.argmin(al[yi, xi])]
+        if not palm_s[int(e[1]), int(e[0])]:
+            continue
+        near = c[np.linalg.norm(c - e, axis=1) < 6]
+        dirn = _unit(e - near.mean(0)) if len(near) > 1 and np.linalg.norm(e - near.mean(0)) > 0.5 else -t
+        dirn = _unit(0.5 * dirn + 0.5 * (-t))
+        e_ss = (e + 0.5) * SS - 0.5
+        n = 4
+        for i in range(n):                              # tapering pieces
+            p = e_ss + dirn * ext_ss * i / n; q = e_ss + dirn * ext_ss * (i + 1) / n
+            r = max(0.0, w_ss / 2 * (1 - i / n) - 0.5)
+            out |= _dil(_segment(H.shape, p, q), r)
+    return out & palm
+
+
+def _median_idx(idx, body, size):
+    """The tone index's median over size x size paint px (SS grid in, SS grid out), inside `body`: slivers and specks
+    thinner than about size / 2 go to the tones round them (the index is ordered, so the median keeps the ramp)."""
+    if size <= 1:
+        return idx
+    v = idx.astype(np.float32).copy()
+    _fill_from(v, body, ~body, 3 * SS)
+    small = v[::SS, ::SS]
+    im = Image.fromarray(np.clip(small * 50, 0, 255).astype(np.uint8)).filter(ImageFilter.MedianFilter(int(size)))
+    med = np.round(np.asarray(im).astype(np.float32) / 50).astype(idx.dtype)
+    big = np.repeat(np.repeat(med, SS, 0), SS, 1)[:idx.shape[0], :idx.shape[1]]
+    return np.where(body, big, idx)
+
+
+def _look7(img, H, NH, ZH, along, F, m, cols, L, gap, fid, D=None, K=None, dbg=None):
+    """Pass 7 (LOOK7) on a toon image (in place, SS grid; _shade has drawn the fill, the details and the outline): the
+    fill redone in up to five tones (TONES7 in cols, missing ones fall to the next), the details redrawn, then the inner
+    lines (finger_lines + palm_lines + run-ons) in the line colour."""
+    line = np.array(cols["line"], np.float32)
+    have = set(cols.get("tones", cols))                # hand_walk.tones7 says which tones are real
+    ramp = []
+    for i, k in enumerate(TONES7):                     # a missing tone takes the nearest one toward lit
+        order = TONES7[i:] if i < 3 else TONES7[i::-1]
+        kk = next((x for x in order if x in have), "lit")
+        ramp.append(np.array(cols[kk], np.float32))
+    ramp = np.stack(ramp)
+    d = NH @ (LIGHT / np.linalg.norm(LIGHT))
+    isline = (np.abs(img[..., :3] - line).sum(-1) < 1) & H
+    body = H & ~isline
+    finger = fid >= 1
+    if gap is None:
+        gap = np.zeros_like(H)
+    sc = line_scale(m, L)
+    # --- the fill
+    th_hl, th_lit, th_mid = L["l7_th"]
+    if L.get("l7_form", True):
+        idx = np.where(d > th_lit, 3, np.where(d > th_mid, 2, 1)).astype(np.int16)
+        if "hl" in have:
+            idx[d > th_hl] = 4
+        under = np.zeros_like(H)
+        under |= finger & (d < L["l7_fing_th"]) & (idx >= 2)        # the finger's shadow side
+        under |= finger & (NH[..., 2] < L["l7_under_nz"])           # turning away (the tips, the curled-under sides)
+        if L.get("l7_palmar") and D is not None:
+            under |= finger & (D[..., 2] > 0.3) & (D[..., 2] > D[..., 1])
+        idx = np.where(under, np.maximum(idx - 1, 1), idx)
+    else:                                                           # the 6b fill: lit / shadow (and hl) by d
+        idx = np.where(d > L.get("shade_th", 0.22), 3, 1).astype(np.int16)
+        idx[d > 0.86] = 4 if "hl" in have else 3
+    if L.get("speck"):                                  # as 6b: no shadow islands on the palm / back of the hand
+        lxy = _unit([LIGHT[0], -LIGHT[1]])
+        deep = ~_smear(~H, lxy[0], lxy[1], L["speck_in"] * m["wrist"] * SS) & (fid <= 1) & body
+        idx = np.where(deep & (idx <= 1), 3, idx)
+        small = (body & (idx <= 1))[::SS, ::SS]
+        near = _dil(~body & H, 1.5 * SS)[::SS, ::SS]
+        drop = np.zeros_like(small)
+        for c in _components(small):
+            xi, yi = c[:, 0].astype(int), c[:, 1].astype(int)
+            if not near[yi, xi].any():
+                drop[yi, xi] = True
+        big = np.repeat(np.repeat(drop, SS, 0), SS, 1)[:H.shape[0], :H.shape[1]]
+        idx = np.where(_dil(big, SS) & body & (idx <= 1), 3, idx)
+    idx[gap & body] = 1
+    idx = _median_idx(idx, body, L.get("l7_median", 0))
+    # --- the lines' seeds
+    seeds = finger_lines(H, NH, ZH, fid, gap, L["fid_dot"], L["fid_step"], L["fid_min"], False, ff=True)
+    pl = np.zeros_like(H)
+    if L.get("l7_lines", True):
+        pl = palm_lines(H, NH, ZH, fid, L["l7_palm_dot"], L["l7_palm_step"]) & ~_dil(seeds, SS)
+    w = max(L["l7_line_min"], L["l7_line_px"] * sc) * SS if L.get("l7_lines", True) else L["fing_px"] * SS * sc
+    ff = seeds & (fid >= 2)
+    run = line_runons(ff, H, fid, along, F["t"], L["l7_ext_px"] * SS, w) if L.get("l7_lines", True) else np.zeros_like(H)
+    allseed = seeds | pl
+    lines = (_dil(allseed, max(0.0, w / 2 - 0.5)) | run) & body
+    # --- contact shadow: on the farther surface (the seed's own id) along every line, and in the closed gaps
+    if L.get("l7_contact", True):
+        dk = np.zeros_like(H); shb = np.zeros_like(H)
+        r1 = w / 2 + L["l7_dark_px"] * SS * max(sc, 0.75)
+        r2 = w / 2 + L["l7_shadow_px"] * SS * max(sc, 0.75)
+        for i in np.unique(fid[allseed]):
+            s_i = allseed & (fid == i)
+            dk |= _dil(s_i, r1) & (fid == i)
+            shb |= _dil(s_i, r2) & (fid == i)
+        dk |= gap
+        dk &= body; shb &= body
+        idx = np.where(shb, np.minimum(idx, 1), idx)
+        idx = np.where(dk, 0, idx)
+    else:                                                           # the 6b band: shadow along the finger lines
+        band = np.zeros_like(H)
+        far = L["far_px"] * SS * sc
+        for i in np.unique(fid[seeds]):
+            band |= _dil(seeds & (fid == i), far) & (fid == i)
+        idx = np.where(band & body, np.minimum(idx, 1), idx)
+    img[body, :3] = ramp[idx[body]]
+    if K is not None or D is not None:                              # the nails and creases again, over the new fill
+        tmp = img.copy()
+        c2 = dict(cols); c2.setdefault("hl", cols["lit"])
+        _details(tmp, H, d, c2, D if L.get("l7_creases", True) else None, K, max(1.0, 0.55 * max(1.5, INNER_LW * m["lw"] * SS)))
+        img[body, :3] = tmp[body, :3]
+    img[lines, :3] = line if L.get("l7_lines", True) else (np.array(cols["shadow"], np.float32) * (1 - L["fing_mix"])
+                                                           + line * L["fing_mix"])
+    if dbg is not None:
+        dbg.update(finger=lines & ~run, runon=run, palmline=_dil(pl, max(0.0, w / 2 - 0.5)) & body, tone=idx,
+                   gap=gap)
+    return idx
+
+
 def notch_lines(H, along, t, m, L, with_apex=False):
     """The finger separation lines (SS grid px): [(p0, p1, p2, dirn)]: from the notch's mouth p0 through its apex to
     the knuckles p1, then on (the tendon) to p2. A notch is a part of a closing of the silhouette (notch_px wide) past
@@ -740,7 +919,9 @@ def toon(B, view, arm, m, R, F, cols=None, details=True, wrist_blend=False, keep
         in_ss = max(1.5, in_ss * line_scale(m, L5))         # pass 5c: thinner inner lines on a thinner hand
     no_inner = np.zeros_like(H) if fid is not None else None   # pass 6: finger_lines replace them
     layers = {"hand": _shade(H, NH, ZH, cols, lw_ss, in_ss, D=D, K=K, valley=valley, dbg=dbg, inner_mask=no_inner)}
-    if L5 is not None:
+    if L5 is not None and L5.get("look7") and fid is not None:     # pass 7
+        _look7(layers["hand"], H, NH, ZH, along, F, m, cols, L5, gap, fid, D=D, K=K, dbg=dbg)
+    elif L5 is not None:
         _look5b(layers["hand"], H, NH, ZH, along, F, m, cols, L5, gap, dbg=dbg, fid=fid)
     if dbg is not None:
         dbg.update(H=H, box=box, final=layers["hand"].copy())
