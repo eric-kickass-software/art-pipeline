@@ -217,6 +217,7 @@ def shape_numbers(rgba, m):
     out["fingers_seen"] = float(np.median(counts)) if counts else 0
     out["width_1x"] = round(wmed, 2)
     out["width_over_length"] = round(wmed / flen, 3)
+    out["length_1x"] = round(flen, 1)
     for name in ("gap_depth_sil", "gap_depth_lines"):
         if name == "gap_depth_sil":
             notch = hp._closing(a, 2) & ~a & (al > 0.3 * m["own_l"])
@@ -396,7 +397,7 @@ DRAWN = (("7b", dict()),
          ("(iv) LOOK8", None))
 
 
-def drawn_sheet(B, out, drawn=DRAWN):
+def drawn_sheet(B, out, drawn=DRAWN, name="drawn", title=None):
     b = B["build"]
     nums, rows = {}, []
     for view, arm, hand in h5b.ARMS:
@@ -404,7 +405,8 @@ def drawn_sheet(B, out, drawn=DRAWN):
         big, small, labs, subs = [], [], [], []
         res_a = None
         for lab, extra in drawn:
-            look = LOOK8 if extra is None else dict(LOOK7B, look5b=dict(LOOK7B["look5b"], **extra))
+            look = (LOOK8 if extra is None else extra if "look5b" in extra    # a whole look, or look5b changes on 7b
+                    else dict(LOOK7B, look5b=dict(LOOK7B["look5b"], **extra)))
             R = h7.render_for(B, look, view, arm)
             res = one_hand(B, view, arm, R, look)
             res_a = res_a or res
@@ -418,8 +420,8 @@ def drawn_sheet(B, out, drawn=DRAWN):
         rows.append(_cells(big, labs, subs))
         rows.append(_cells(small, ["1x"] + [""] * (len(small) - 1), [""] * len(small)))
     head = hw._row([Image.new("RGB", (1200, 1), (250, 250, 250))],
-                   [f"{b}: the drawn silhouette in 2D (the mesh as 7b), {Z}x and 1x"])
-    imageops.save(h5.stack([head] + rows), out / f"drawn_{b}.png")
+                   [title or f"{b}: the drawn silhouette in 2D (the mesh as 7b), {Z}x and 1x"])
+    imageops.save(h5.stack([head] + rows), out / f"{name}_{b}.png")
     return nums
 
 

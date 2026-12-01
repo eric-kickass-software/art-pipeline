@@ -498,12 +498,18 @@ LOOK8_KEYS = dict(l8=False,
                                       # to this at the tip (only its sides that face the background or another finger)
                   l8_point=0.0,       # and by up to this much more over the last l8_point_len of its length (a tip
                   l8_point_len=0.2,   # slightly pointed rather than round)
+                  l8_round=0.0,       # pass 8b: the four fingers' tips opened round, radius this x each half-width
                   l8_simplify=0.0)    # the outline simplified (Douglas-Peucker) with this tolerance after close_gaps
 # pass 8 (drawn_human.male.png): tapered, slightly pointed fingers and gaps closed only up to 6 paint px (7b: 10), so the
 # fingers keep a little of their silhouette gaps as the own hands do; the outline simplified at 1.5 paint px and the
 # gaps carved 10 px deeper (both barely visible at 1x, kept as harmless)
 LOOK8 = dict(LOOK7B, **dict(LOOK8_KEYS, l8=True, l8_simplify=1.5, l8_taper=0.3, l8_point=0.3, l8_deepen=10.0,
                             l8_deepen_w=2.0), gap_px=6.0)
+# pass 8b (taper_<build>.png): pass 8's taper + point made spikes (tip roundness 0.44, own hands 0.57): no point, a
+# mild taper (per build: {"<build>": v, "*": v}, resolved in toon), the tips opened round (round_tips, radius 0.8 x
+# each finger's half-width; costs about 1 px of finger length at 1x) and no gap carving (it read as separate spikes
+# and did not raise the gap depth at 1x; the column "no carve" had the rounder tips on 5 of 8 hands)
+LOOK8B = dict(LOOK8, l8_point=0.0, l8_taper={"halforc.male": 0.15, "*": 0.1}, l8_round=0.8, l8_deepen=0.0)
 
 
 def line_scale(m, L):
@@ -1103,6 +1109,36 @@ def deepen_gaps(H, fid, along, m, px, w_px, kn=0.42):
     return rm
 
 
+def round_tips(H, fid, along, m, k, kn=0.42, ids=(2, 3, 4, 5)):
+    """Pass 8b (l8_round): the pixels (SS grid) to take off each of the four fingers past the knuckles so its convex
+    corners (the tip above all) are round with a radius of k x its half-width (area / length along its axis): a
+    morphological opening of that finger alone, removing only pixels near the background (not where it touches the
+    palm or another finger). k about 0.8: a nearly half-round tip; a finger is never opened away (radius < half-width)."""
+    rm = np.zeros_like(H)
+    palm = H & (fid == 0)
+    palm_c = np.argwhere(palm)[:, ::-1].mean(0) if palm.any() else None
+    zone = (along > kn * m["own_l"])
+    for i in ids:
+        Fi = H & (fid == i)
+        ys, xs = np.nonzero(Fi)
+        if len(xs) < 40 * SS:
+            continue
+        P = np.stack([xs, ys], 1).astype(float)
+        c0, ax, _ = _finger_frame(P, palm_c)
+        s = (P - c0) @ ax
+        half = len(xs) / max(1.0, s.max() - s.min()) / 2
+        r = min(k, 0.9) * half
+        if r < 1.5:
+            continue
+        y0, x0 = max(0, ys.min() - 2), max(0, xs.min() - 2)
+        y1, x1 = ys.max() + 3, xs.max() + 3
+        sub = Fi[y0:y1, x0:x1]
+        opened = _dil(_ero(sub, r), r)
+        near_bg = _dil(~H[y0:y1, x0:x1], r)
+        rm[y0:y1, x0:x1] |= sub & ~opened & near_bg & zone[y0:y1, x0:x1]
+    return rm
+
+
 def drawn_pre(H, fid, along, m, L, dbg=None):
     """Pass 8: the drawn-silhouette edits before close_gaps (deepened gaps, tapered fingers), removals only; pixels a
     removal would leave enclosed (not reaching the background) stay. Returns the new H."""
@@ -1112,6 +1148,8 @@ def drawn_pre(H, fid, along, m, L, dbg=None):
     if L.get("l8_taper", 0) > 0 or L.get("l8_point", 0) > 0:
         rm |= taper_fingers(H, fid, L.get("l8_taper", 0.0), L.get("l8_point", 0.0), L.get("l8_point_len", 0.2))
     H2 = H & ~rm
+    if L.get("l8_round", 0) > 0:                        # pass 8b: round the (tapered) tips last
+        H2 &= ~round_tips(H2, fid, along, m, L["l8_round"], L.get("knuckle", 0.42))
     H2 |= H & ~_outside(H2)                             # enclosed: back
     if dbg is not None:
         dbg["l8_removed"] = H & ~H2
@@ -1147,6 +1185,8 @@ def toon(B, view, arm, m, R, F, cols=None, details=True, wrist_blend=False, keep
     L5 = fid = None
     if look5b is not None and look5b is not False:
         L5 = dict(LOOK5B, **look5b) if isinstance(look5b, dict) else LOOK5B
+        L5 = {k: (v.get(B["build"], v["*"]) if k.startswith("l8_") and isinstance(v, dict) and "*" in v else v)
+              for k, v in L5.items()}                   # pass 8b: l8_* values may be per build ({"<build>": v, "*": v})
         H0 = H
         if L5.get("l8") and "f" in R:                       # pass 8: deepened gaps, tapered fingers (removals)
             fid0, = _sample(F, box, [R["f"]], res)

@@ -201,6 +201,44 @@ def test_taper_fingers_narrows_the_tip_not_the_knuckle_and_spares_the_palm_side(
     assert H2[50, 100] and H2[185, 110] and H2.sum() < H.sum()
 
 
+def _tip_round(L5, build="human.male"):
+    """A synthetic round-tipped finger hanging from a palm, tapered as L5 (per-build values resolved as toon does);
+    the finger's width a quarter of its own width short of the tip over its width at mid-length (round tip: ~0.9)."""
+    h, w = 240, 200
+    H = np.zeros((h, w), bool); fid = np.zeros((h, w), np.int16)
+    H[20:80, 20:180] = True
+    yy, xx = np.mgrid[0:h, 0:w]
+    f = ((yy >= 80) & (yy < 190) & (xx >= 90) & (xx < 130)) | (np.hypot(yy - 190, xx - 110) < 20)
+    H |= f; fid[f] = 3
+    L = {k: (v.get(build, v["*"]) if isinstance(v, dict) and "*" in v else v) for k, v in L5.items()}
+    L["l8_deepen"] = 0.0                                    # one finger: no gaps to carve
+    H2 = hp.drawn_pre(H, fid, yy.astype(float), dict(own_l=100.0), L)
+    tip = np.nonzero(H2[:, 110])[0].max()
+    width = lambda y: H2[y].sum()
+    return width(tip - 10) / width(135)
+
+
+def test_look8b_tips_are_round_not_pointed():
+    for b in ("human.male", "elf.female", "halforc.male"):
+        assert _tip_round(hp.LOOK8B, b) > 0.75, b
+    assert _tip_round(hp.LOOK8) < _tip_round(hp.LOOK8B)          # pass 8's tips were the pointed ones
+    assert hp.LOOK8B["l8_point"] == 0 and all(hp.LOOK8B[k] == v for k, v in hp.LOOK8.items()
+                                               if k not in ("l8_taper", "l8_point", "l8_deepen", "l8_round"))
+
+
+def test_round_tips_blunts_a_pointed_finger_and_keeps_it():
+    h, w = 240, 200
+    H = np.zeros((h, w), bool); fid = np.zeros((h, w), np.int16)
+    H[20:80, 20:180] = True
+    yy, xx = np.mgrid[0:h, 0:w]
+    f = (yy >= 80) & (yy < 200) & (np.abs(xx - 110) < 20 * np.clip((200 - yy) / 40, 0, 1))   # a spike for a tip
+    H |= f; fid[f] = 3
+    rm = hp.round_tips(H, fid, yy.astype(float), dict(own_l=100.0), 0.8)
+    H2 = H & ~rm
+    assert rm[170:200].sum() > 0 and not rm[:80].any()
+    assert H2[150:170, 110].all() and H2[120].sum() == H[120].sum()     # the finger stays, its body untouched
+
+
 def test_look8_is_look7b_plus_the_drawn_keys():
     L7, L8 = hp.LOOK7B, hp.LOOK8
     assert L8["l8"] and L8["l8_taper"] > 0 and L8["gap_px"] < L7["gap_px"]

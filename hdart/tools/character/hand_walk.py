@@ -329,6 +329,9 @@ HAND_LOOK7B = dict(HAND_LOOK7, look5b=dict(hp.LOOK7B), tones=dict(min_step=18.0)
 # finger length as 7b)
 HAND_LOOK8 = dict(HAND_LOOK7B, look5b=dict(hp.LOOK8))
 
+# pass 8b (taper_<build>.png): pass 8 without the pointed tips (hp.LOOK8B)
+HAND_LOOK8B = dict(HAND_LOOK7B, look5b=dict(hp.LOOK8B))
+
 
 def per_build(x, build):
     """A look value that may be given per build ({"<build>": v, "*": default}); other values as they are."""
