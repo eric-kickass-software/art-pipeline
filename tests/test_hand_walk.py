@@ -242,3 +242,10 @@ def test_look8_keeps_look7b_views_and_tones():
     L, L8 = hw.HAND_LOOK7B, hw.HAND_LOOK8
     assert L8["look5b"]["l8"] and not L["look5b"].get("l8")
     assert all(L8[k] == L[k] for k in L if k != "look5b")
+
+
+if __name__ == "__main__":   # tests/run_all.py runs each test file as a script
+    _tests = [(n, f) for n, f in sorted(globals().items()) if n.startswith("test_") and callable(f)]
+    for _n, _f in _tests:
+        _f()
+    print(f"ok ({len(_tests)} tests)")

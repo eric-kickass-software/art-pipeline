@@ -244,3 +244,10 @@ def test_look8_is_look7b_plus_the_drawn_keys():
     assert L8["l8"] and L8["l8_taper"] > 0 and L8["gap_px"] < L7["gap_px"]
     assert all(L8[k] == v for k, v in L7.items() if k != "gap_px")
     assert not L7.get("l8")
+
+
+if __name__ == "__main__":   # tests/run_all.py runs each test file as a script
+    _tests = [(n, f) for n, f in sorted(globals().items()) if n.startswith("test_") and callable(f)]
+    for _n, _f in _tests:
+        _f()
+    print(f"ok ({len(_tests)} tests)")
