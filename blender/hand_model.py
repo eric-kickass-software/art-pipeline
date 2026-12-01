@@ -14,7 +14,8 @@ jobs.json: {"out": dir, "res": 768, "ortho": 1.6, "voxel": 0.007, "girth": 1.0,
 Pass 3 (mpfb): "pose" may be a grip type of the json's "grips" ("grip_hammer", ...; per job "r": the radius key,
 "weapon": the stand-in, "single": no second hand on grip_two_hand), with "roll" (forearm about its own axis) and
 "pitch" (forearm raised forward) in degrees per job; the stand-in weapon (weapon_prims) is the "cyl" pass. "details":
-true (default) also writes <name>.hand_d.png / .hand_k.png (detail_attrs: crease phase / weights, nails, knuckles).
+true (default) also writes <name>.hand_d.png / .hand_k.png (detail_attrs: crease phase / weights, nails, knuckles)
+and (pass 6) <name>.hand_f.png (finger_ids: which finger each face belongs to).
 
 model "mpfb": a MakeHuman hand (blender/hand_mpfb_export.py made the .blend; MPFB itself is not needed here), posed by
 the bone rotations in the json (the same values for every variant), subdivided once; the grip handle is the json's
@@ -299,7 +300,38 @@ def mpfb_load(blend, variant):
         pb.rotation_mode = "QUATERNION"
     sub = ob.modifiers.new("subsurf", "SUBSURF")
     sub.levels = sub.render_levels = 1
+    finger_ids(ob)
     return ob, rig
+
+
+FINGER_IDS = ("palm", "thumb", "index", "middle", "ring", "pinky")
+
+
+def finger_ids(ob):
+    """Pass 6: a face-constant colour attribute "f" (corner domain, so nothing blends across a face): R = (id + 0.5) / 8
+    with id the index in FINGER_IDS of the finger whose three bones carry most of the face's vertex weight (0 = the
+    palm: hand_r / lowerarm_r carry more). The 2D side draws finger lines only where this id changes."""
+    me = ob.data
+    gname = {g.index: g.name for g in ob.vertex_groups}
+    def which(name):
+        for i, f in enumerate(FINGER_IDS[1:], 1):
+            if name.startswith(f + "_"):
+                return i
+        return 0
+    gid = {i: which(n) for i, n in gname.items()}
+    vw = []
+    for v in me.vertices:
+        w = [0.0] * len(FINGER_IDS)
+        for g in v.groups:
+            w[gid.get(g.group, 0)] += g.weight
+        vw.append(w)
+    a = me.color_attributes.get("f") or me.color_attributes.new("f", "FLOAT_COLOR", "CORNER")
+    for poly in me.polygons:
+        w = [sum(vw[vi][k] for vi in poly.vertices) for k in range(len(FINGER_IDS))]
+        fid = max(range(len(FINGER_IDS)), key=lambda k: w[k])
+        c = ((fid + 0.5) / 8.0, 0.0, 0.0, 1.0)
+        for li in poly.loop_indices:
+            a.data[li].color = c
 
 
 def mpfb_pose(rig, Q):
@@ -601,7 +633,7 @@ def main():
     cam.data.clip_start, cam.data.clip_end = 0.1, 40
     hands, rigs, twins = {}, {}, {}
     cyl = None if mpfb else build_cyl()
-    md, mk, mw = mat_attr("d"), mat_attr("k"), mat_attr("wid")
+    md, mk, mw, mf = mat_attr("d"), mat_attr("k"), mat_attr("wid"), mat_attr("f")
     for job in cfg["jobs"]:
         M = side_matrix(job["side"])
         wid = False
@@ -699,6 +731,7 @@ def main():
         if mpfb and cfg.get("details", True):
             hand.data.materials.clear(); hand.data.materials.append(md); shoot(scene, base + ".hand_d.png", False)
             hand.data.materials.clear(); hand.data.materials.append(mk); shoot(scene, base + ".hand_k.png", False)
+            hand.data.materials.clear(); hand.data.materials.append(mf); shoot(scene, base + ".hand_f.png", False)
         info = {"res": res, "ortho": ortho, "dist": DIST, "z_lo": DIST - ZSPAN / 2, "z_span": ZSPAN, "az": job["az"],
                 "el": job["el"], "side": job["side"], "pose": job["pose"], "model": "mpfb" if mpfb else "capsule",
                 "variant": key if mpfb else None, "roll": job.get("roll", 0.0), "pitch": job.get("pitch", 0.0),

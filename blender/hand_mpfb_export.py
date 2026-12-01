@@ -70,11 +70,18 @@ POSE_DEF = {
     "relaxed_open": {"index": [(10, -5), (16, 0), (8, 0)], "middle": [(11, 0), (17, 0), (8, 0)],
                      "ring": [(12, 4), (18, 0), (9, 0)], "pinky": [(14, 8), (20, 0), (10, 0)],
                      "thumb": [(14, 22), (10, 0), (12, 0)]},
+    # pass 6: a naturally hanging relaxed hand, the curl growing from the index to the little finger, the thumb relaxed
+    # alongside the index and a little forward (between relaxed_open and loose_fist). Started at index 28/38/20 ..
+    # pinky 46/56/30 (the fingertips turned back into the palm: a claw at puppet size, sweep_relaxed_curl_*.png), eased
+    # to this, with a small fan so the fingers part at puppet size
+    "relaxed_curl": {"index": [(22, 4), (32, 0), (16, 0)], "middle": [(27, 0), (38, 0), (19, 0)],
+                     "ring": [(32, -3), (44, 0), (22, 0)], "pinky": [(37, -6), (50, 0), (25, 0)],
+                     "thumb": [(12, 2), (14, 0), (16, 0)]},
     "loose_fist": {"index": [(58, 0), (72, 0), (38, 0)], "middle": [(60, 0), (75, 0), (40, 0)],
                    "ring": [(62, 0), (77, 0), (40, 0)], "pinky": [(64, 0), (78, 0), (42, 0)],
                    "thumb": [(22, -10), (20, 0), (18, 0)]},
 }
-SIMPLE_POSES = ("relaxed", "relaxed_open", "loose_fist")    # plain rotations (no solver), rewritten by --poses-only
+SIMPLE_POSES = ("relaxed", "relaxed_open", "relaxed_curl", "loose_fist")    # plain rotations (no solver), rewritten by --poses-only
 GRIP = dict(r=0.075, axis=(1.0, 0.0, 0.22), length=1.7, gap=0.01)   # model space (u, v, w), u toward the thumb
 
 # Pass 3: grip types from reference (work/review/2026-11-30-a11-hands-grips/grip_notes.md). Per type:

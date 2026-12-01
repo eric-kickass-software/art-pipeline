@@ -73,3 +73,43 @@ def test_grip_build_jobs_name_like_route_a_and_roll_per_hand():
     near = hp.NEAR_SIDE["front"]; far = "R" if near == "L" else "L"
     assert jobs[f"front_grip_{near}"]["roll"] == hp.NEAR_ROLL["front"]
     assert jobs[f"front_grip_{far}"]["roll"] == hp.FAR_ROLL["front"]
+
+
+def _two_fingers(touch_rows):
+    """Two vertical fingers (ids 2 and 3) side by side on an SS-grid canvas, both facing the camera; in `touch_rows`
+    the right one's normal turns away (a real gap between them), elsewhere they share a smooth surface (the web)."""
+    h, w = 64, 48
+    H = np.zeros((h, w), bool); H[4:60, 8:40] = True
+    fid = np.zeros((h, w), np.int16); fid[:, 8:24] = 2; fid[:, 24:40] = 3
+    N = np.zeros((h, w, 3), np.float32); N[..., 2] = 1.0
+    Z = np.full((h, w), 1.0, np.float32)
+    r0, r1 = touch_rows
+    N[r0:r1, 24:40] = (0.8, 0.0, 0.6)                    # turned 53 deg: cos 0.6 < 0.8
+    return H, N, Z, fid
+
+
+def test_finger_lines_follow_the_id_boundary_and_stop_with_the_gap():
+    """Pass 6: lines only where the finger id changes and the surface breaks; none on the smooth web, none across a
+    finger (every line pixel sits next to the boundary column)."""
+    H, N, Z, fid = _two_fingers((30, 60))
+    L = hp.finger_lines(H, N, Z, fid, min_px=0)
+    ys, xs = np.nonzero(L)
+    assert len(ys) > 0
+    assert set(np.unique(xs).tolist()) <= set(range(24 - hp.SS, 24 + hp.SS))   # on the boundary, never in a finger
+    assert ys.min() >= 30 - hp.SS // 2 and ys.max() < 60                       # stops where the gap stops
+
+
+def test_finger_lines_skip_palm_against_fingers_but_keep_the_thumb():
+    H, N, Z, fid = _two_fingers((4, 60))
+    Zs = Z.copy(); Zs[:, 24:40] = 1.2                                     # a depth step too
+    palm = fid.copy(); palm[:, 8:24] = 0
+    assert not hp.finger_lines(H, N, Zs, palm, min_px=0).any()           # palm | finger: no line (no loop round it)
+    assert hp.finger_lines(H, N, Zs, palm, min_px=0, palm=True).any()
+    thumb = palm.copy(); thumb[:, 24:40] = 1
+    assert hp.finger_lines(H, N, Zs, thumb, min_px=0).any()              # palm | thumb: kept
+
+
+def test_finger_lines_drop_short_pieces():
+    H, N, Z, fid = _two_fingers((30, 32))
+    assert hp.finger_lines(H, N, Z, fid, min_px=0).any()
+    assert not hp.finger_lines(H, N, Z, fid, min_px=3.0).any()          # a half paint px break: dropped

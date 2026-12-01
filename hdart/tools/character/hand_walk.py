@@ -215,6 +215,12 @@ HAND_LOOK5B_FIST = dict(HAND_LOOK5B_OPEN, pose="loose_fist", fit_pose="relaxed",
 HAND_LOOK5C = dict(HAND_LOOK5B_OPEN, pose={"near": "relaxed_open", "far": "loose_fist"},
                    fit_pose={"near": "relaxed_open", "far": "relaxed"}, look5b=dict(hp.LOOK5C),
                    roll={"front_L": 30.0, "back_R": -30.0, "front_R": -30.0, "back_L": 30.0})
+# pass 6 (work/review/2026-11-30-a11-hands-pass6): both hands relaxed_curl (fitted on itself: on the relaxed render the
+# curled hand came out a little shorter than the figures' own),
+# the finger lines from the render's finger ids (hp.LOOK6: no straight notch lines, tendons or depth-step loops)
+HAND_LOOK6 = dict(HAND_LOOK5C, pose="relaxed_curl", fit_pose="relaxed_curl", look5b=dict(hp.LOOK6),
+                  roll={"front_L": 30.0, "back_R": -30.0, "front_R": -30.0, "back_L": 60.0})  # sweep_relaxed_curl_*.png
+# (front far at 60: the thumb tip meets the index and leaves a ring; at -30 the curled fingers show as a row)
 
 
 def per_build(x, build):
@@ -237,7 +243,8 @@ def keep_mask(lower, line):
 
 
 def generic_hands(B, raw, skin=True, wrist_blend=True, join=True, lw=HAND_LW, inner=hp.INNER_LW, valley=hp.VALLEY,
-                  trim=TRIM, contrast=0.0, pose="relaxed", fit_pose="relaxed", across=1.0, look5b=None, deep=False):
+                  trim=TRIM, contrast=0.0, pose="relaxed", fit_pose="relaxed", across=1.0, look5b=None, deep=False,
+                  dbg=None):
     """{view: dict(hands={part: rgba}, bands={part: band}, info={arm: ...})}: both hands of each view swapped for the
     relaxed generic hand, fitted to the template's wrist (hand_proto.fit) and toon-shaded.
     lw: the hand's line width x the arm's; inner, valley: hp.toon's inner-line width and groove lines; trim: TRIM;
@@ -268,8 +275,9 @@ def generic_hands(B, raw, skin=True, wrist_blend=True, join=True, lw=HAND_LW, in
                 lower = trim_lower(B["parts"][v][f"{arm}.lower"], line, trim)
                 hands[f"{arm}.lower"] = lower
                 keep = keep_mask(lower, line)
+            D = None if dbg is None else dbg.setdefault((v, arm), {})
             L = hp.toon(B, v, arm, m, R, F, details=True, wrist_blend=wrist_blend, keep=keep, inner=inner,
-                        valley=valley, look5b=look5b)
+                        valley=valley, look5b=look5b, dbg=D)
             hands[f"{arm}.hand"] = L["hand"]
             if skin:
                 bands[f"{arm}.hand"] = band_of(L["hand"], key, sorted(set(m["levels"])), m["line"])

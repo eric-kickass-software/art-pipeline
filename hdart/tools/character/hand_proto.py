@@ -159,7 +159,9 @@ def render_passes(raw, res=768, ortho=1.6, girth=1.0, force=False, jobs=None, **
     raw.mkdir(parents=True, exist_ok=True)
     jobs = jobs or [dict(name=f"{v}_{p}_{s}", pose=p, side=s, az=CAMS[v][0], el=CAMS[v][1])
                     for v in CAMS for p in POSES for s in "LR"]
-    if not force and all((raw / f"{j['name']}.json").exists() for j in jobs):
+    need_f = model.get("model") == "mpfb" and model.get("details", True)    # pass 6: the finger-id pass too
+    if not force and all((raw / f"{j['name']}.json").exists() and (not need_f or (raw / f"{j['name']}.hand_f.png").exists())
+                         for j in jobs):
         return 0.0
     cfg = dict(out=str(raw), res=res, ortho=ortho, girth=girth, jobs=jobs, **model)
     with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False, encoding="utf-8") as f:
@@ -186,6 +188,9 @@ def passes(raw, name):
         p = raw / f"{name}.hand_{tag}.png"
         if p.exists():
             out[tag] = np.asarray(Image.open(p).convert("RGB")).astype(np.float32) / 255
+    p = raw / f"{name}.hand_f.png"              # pass 6: finger ids (hand_model.py finger_ids: 0 palm, 1 thumb .. 5 pinky)
+    if p.exists():
+        out["f"] = np.floor(np.asarray(Image.open(p).convert("RGB"))[..., 0].astype(np.float32) / 255 * 8).astype(np.int16)
     p = raw / f"{name}.cyl_k.png"               # pass 4: a weapons.json weapon's material ids
     if p.exists():
         out["wid"] = np.floor(np.asarray(Image.open(p).convert("RGB"))[..., 0].astype(np.float32) / 255 * 8).astype(np.int16)
@@ -315,9 +320,11 @@ def valleys(mask, N, k, th):
     return ok & (dx + dy < -th)
 
 
-def _shade(mask, N, Z, cols, lw_ss, inner_ss, D=None, K=None, valley=0.0):
+def _shade(mask, N, Z, cols, lw_ss, inner_ss, D=None, K=None, valley=0.0, dbg=None, inner_mask=None):
     """Toon: 3 skin levels by N . LIGHT, a silhouette line inside the edge, thinner lines at depth steps and creases
-    (and at grooves where the normal converges, if valley > 0: its threshold, see `valleys`)."""
+    (and at grooves where the normal converges, if valley > 0: its threshold, see `valleys`).
+    dbg (pass 6): a dict that gets each line source's mask (SS grid) and the fill before the lines.
+    inner_mask (pass 6): the inner lines' seed pixels given (e.g. finger_lines), instead of depth steps / creases."""
     d = N @ (LIGHT / np.linalg.norm(LIGHT))
     img = np.zeros(mask.shape + (4,), np.float32)
     lit, sh, hl, line = (np.array(cols[k], np.float32) for k in ("lit", "shadow", "hl", "line"))
@@ -338,11 +345,14 @@ def _shade(mask, N, Z, cols, lw_ss, inner_ss, D=None, K=None, valley=0.0):
     for ax in (0, 1):
         nb = np.roll(N, k, ax); nm = np.roll(mask, k, ax)
         cr |= mask & nm & ((N * nb).sum(-1) < 0.35)
-    if valley > 0:
-        cr |= valleys(mask, N, SS, valley)
-    inner = _dil(st | cr, inner_ss) & mask
+    va = valleys(mask, N, SS, valley) if valley > 0 else np.zeros_like(mask)
+    seed = (st | cr | va) if inner_mask is None else inner_mask
+    inner = _dil(seed, inner_ss) & mask
+    if dbg is not None:                         # only the lines drawn (inner_mask given: none of these three)
+        on = (lambda x: _dil(x, inner_ss) & mask) if inner_mask is None else (lambda x: np.zeros_like(mask))
+        dbg.update(fill=img[..., :3].copy(), edge=edge, step=on(st), crease=on(cr), valley=on(va), inner=inner)
     if K is not None or D is not None:
-        _details(img, mask, d, cols, D, K, max(1.0, 0.55 * inner_ss))
+        _details(img, mask, d, cols, D, K, max(1.0, 0.55 * inner_ss), dbg)
     img[edge | inner, :3] = line
     return img
 
@@ -365,7 +375,7 @@ def _crossings(phase, levels, k, valid):
     return out
 
 
-def _details(img, mask, d, cols, D, K, dlw):
+def _details(img, mask, d, cols, D, K, dlw, dbg=None):
     """Pass 3 hand details on a toon image (in place): knuckle bumps a tone lighter, fingernails a lighter tone with a
     thin outline, short crease lines across the finger joints on the back (stronger where straight) and inside bent
     ones; all thinner and softer than the figure's lines (a mix of the shadow and line colours)."""
@@ -380,12 +390,16 @@ def _details(img, mask, d, cols, D, K, dlw):
         nail_lit, nail_sh = hl * 0.6 + np.array([255, 238, 236], np.float32) * 0.4, lit * 0.7 + hl * 0.3
         img[nail, :3] = np.where((d[nail] > 0.08)[:, None], nail_lit, nail_sh)
         img[nail & ~_ero(nail, dlw), :3] = crease
+        if dbg is not None:
+            dbg["nail"] = nail & ~_ero(nail, dlw)
     if D is not None:
         ph, wd, wp = D[..., 0], D[..., 1], D[..., 2]
         dor = _crossings(ph, (0.5 - CREASE_STEP, 0.5, 0.5 + CREASE_STEP), k, (wd > 0.2) & mask)
         pal = _crossings(ph, (0.5,), k, (wp > 0.3) & mask)
-        for m_, w in ((dor, wd), (pal, wp)):
+        for nm, m_, w in (("dorsal", dor, wd), ("palmar", pal, wp)):
             m_ = _dil(m_, max(0.0, dlw - 1)) & mask
+            if dbg is not None:
+                dbg[nm] = m_
             a = np.clip(w * 1.4, 0, 1)[m_][:, None]
             img[m_, :3] = img[m_, :3] * (1 - a) + crease * a
 
@@ -432,6 +446,16 @@ LOOK5B = dict(gap_px=6.0,       # gaps between the fingers up to this wide are c
 # pass 5c: blunt fingertips (lines and band stop short of the tips) and lines that scale with the hand (elf.female's
 # slender hand had a dark wedge of lines at 1x)
 LOOK5C = dict(tip_line=4.0, tip_band=5.0, fing_ref=14.0)
+# pass 6: the finger lines from the render's finger ids (finger_lines) in place of notch_lines' straight lines, the
+# tendons and the depth-step / crease inner lines (pass 5c's straight notch lines crossed the fingers of the open hand,
+# and the depth steps drew a loop round every curled finger of the fist: lines_<build>.png in
+# work/review/2026-11-30-a11-hands-pass6)
+LOOK6 = dict(LOOK5C, fid=True,
+             fid_dot=0.8,       # a break between two fingers: their normals k px apart turn more than this (cos) ...
+             fid_step=0.02,     # ... or the depth steps by more than this (hand lengths), or a closed gap is there
+             fid_min=3.0,       # line pieces shorter than this (paint px) are dropped
+             fid_palm=False)    # lines between the palm and the four fingers too (off: a curled finger over the palm
+                                # got a loop round it; the thumb against the palm keeps its line either way)
 
 
 def line_scale(m, L):
@@ -487,7 +511,7 @@ def close_gaps(H, NH, ZH, along, F, m, L):
     return H2, N2, Z2, gap
 
 
-def _look5b(img, H, NH, ZH, along, F, m, cols, L, gap=None):
+def _look5b(img, H, NH, ZH, along, F, m, cols, L, gap=None, dbg=None, fid=None):
     """Pass 5b details on a toon image (in place, SS grid): a deeper shadow on the fingers' sides and tips, finger
     separation lines past the knuckles wide enough to survive the puppet's half size, thin tendon lines running on a
     short way up the back of the hand, and a shadow band along each line's side away from the light."""
@@ -508,6 +532,18 @@ def _look5b(img, H, NH, ZH, along, F, m, cols, L, gap=None):
     sc = line_scale(m, L)
     w = L["fing_px"] * SS * sc
     far = L["far_px"] * SS * sc
+    if L.get("fid") and fid is not None:                    # pass 6: lines on the render's finger boundaries
+        seeds = finger_lines(H, NH, ZH, fid, gap, L["fid_dot"], L["fid_step"], L["fid_min"], L.get("fid_palm", False))
+        lines = _dil(seeds, max(0.0, w / 2 - 0.5)) & body
+        band = np.zeros_like(H)
+        for i in np.unique(fid[seeds]):                      # the shadow band: on the farther finger, within its id
+            band |= _dil(seeds & (fid == i), far) & (fid == i)
+        band &= body & ~lines
+        img[band, :3] = sh
+        img[lines, :3] = sh * (1 - L["fing_mix"]) + line * L["fing_mix"]
+        if dbg is not None:
+            dbg.update(finger=lines, band=band, gap=gap if gap is not None else np.zeros_like(H))
+        return []
     segs = notch_lines(H, along, t, m, L, with_apex=True)
     fl = np.zeros_like(H); tl = np.zeros_like(H); band = np.zeros_like(H)
     for (p0, p1, p2, dirn, apex) in segs:
@@ -532,6 +568,8 @@ def _look5b(img, H, NH, ZH, along, F, m, cols, L, gap=None):
     img[band, :3] = sh
     img[tl, :3] = img[tl, :3] * (1 - L["tendon_mix"]) + (sh * 0.4 + line * 0.6) * L["tendon_mix"]
     img[lines, :3] = sh * (1 - L["fing_mix"]) + line * L["fing_mix"]
+    if dbg is not None:
+        dbg.update(notch=lines, tendon=tl, band=band, gap=gap if gap is not None else np.zeros_like(H))
     return segs
 
 
@@ -558,6 +596,40 @@ def _components(mask):
                     left.remove(nb); stack.append(nb)
         comps.append(np.array(comp, float))
     return comps
+
+
+def finger_lines(H, NH, ZH, fid, gap=None, dot=0.8, step=0.02, min_px=3.0, palm=False):
+    """Pass 6: the seed pixels (SS grid) of the lines between fingers, from the render's finger ids (passes()["f"]):
+    two hand pixels SS/2 apart with different ids (a finger and the next one, or a finger and the palm) where the
+    surface really breaks: the normals turn (cos < dot), the depth steps (> step), or one of them is a closed gap
+    (close_gaps). The farther pixel of the pair is marked, so the nearer finger keeps its full shape. Where two fingers'
+    ids meet on a smooth surface (the web between them, the knuckles' row) there is no line, so a line stops where the
+    gap stops, and it can never run across a finger: it is always on an id boundary. Pieces under min_px paint px go."""
+    k = max(1, SS // 2)
+    gap = np.zeros_like(H) if gap is None else gap
+    out = np.zeros_like(H)
+    for ax in (0, 1):
+        sl_a = [slice(None)] * 2; sl_b = [slice(None)] * 2
+        sl_a[ax] = slice(0, -k); sl_b[ax] = slice(k, None)
+        a, b = tuple(sl_a), tuple(sl_b)
+        pair = H[a] & H[b] & (fid[a] != fid[b])
+        if not palm:                                        # no palm | finger lines (the thumb keeps its own)
+            pair &= ~(((fid[a] == 0) & (fid[b] >= 2)) | ((fid[b] == 0) & (fid[a] >= 2)))
+        brk = ((NH[a] * NH[b]).sum(-1) < dot) | (np.abs(ZH[a] - ZH[b]) > step) | gap[a] | gap[b]
+        hit = pair & brk
+        far_a = ZH[a] >= ZH[b]
+        out[a] |= hit & far_a
+        out[b] |= hit & ~far_a
+    if min_px > 0 and out.any():
+        small = _dil(out, 1)[::SS, ::SS] & H[::SS, ::SS]
+        keep = np.zeros_like(small)
+        for c in _components(small):
+            ext = np.ptp(c, 0).max() + 1
+            if ext >= min_px:
+                keep[c[:, 1].astype(int), c[:, 0].astype(int)] = True
+        big = np.repeat(np.repeat(keep, SS, 0), SS, 1)[:H.shape[0], :H.shape[1]]
+        out &= _dil(big, SS)
+    return out
 
 
 def notch_lines(H, along, t, m, L, with_apex=False):
@@ -589,7 +661,7 @@ def notch_lines(H, along, t, m, L, with_apex=False):
 
 
 def toon(B, view, arm, m, R, F, cols=None, details=True, wrist_blend=False, keep=None, inner=INNER_LW, valley=VALLEY,
-         look5b=None):
+         look5b=None, dbg=None):
     """One hand's layers on the paint canvas (RGBA uint8 each): hand (whole), and for a grip: under, weapon, fingers
     (draw under < weapon < fingers; fingers = the hand minus where it is behind the weapon).
     keep (pass 4): a canvas bool mask of where the hand may show (the hand side of the forearm's cut, and under the
@@ -614,17 +686,23 @@ def toon(B, view, arm, m, R, F, cols=None, details=True, wrist_blend=False, keep
     D = K = None
     if details and "d" in R:
         D, K = _sample(F, box, [R["d"], R["k"]], res)
-    L5 = None
+    L5 = fid = None
     if look5b is not None and look5b is not False:
         L5 = dict(LOOK5B, **look5b) if isinstance(look5b, dict) else LOOK5B
         H, NH, ZH, gap = close_gaps(H, NH, ZH, along, F, m, L5)
         if D is not None:
             for arr in (D, K):
                 _fill_from(arr, H & ~gap, gap, 2 * L5["gap_px"] * SS)
+        if L5.get("fid") and "f" in R:
+            fid, = _sample(F, box, [R["f"]], res)
+            _fill_from(fid, H & ~gap, gap, 2 * L5["gap_px"] * SS + 2)
         in_ss = max(1.5, in_ss * line_scale(m, L5))         # pass 5c: thinner inner lines on a thinner hand
-    layers = {"hand": _shade(H, NH, ZH, cols, lw_ss, in_ss, D=D, K=K, valley=valley)}
+    no_inner = np.zeros_like(H) if fid is not None else None   # pass 6: finger_lines replace them
+    layers = {"hand": _shade(H, NH, ZH, cols, lw_ss, in_ss, D=D, K=K, valley=valley, dbg=dbg, inner_mask=no_inner)}
     if L5 is not None:
-        _look5b(layers["hand"], H, NH, ZH, along, F, m, cols, L5, gap)
+        _look5b(layers["hand"], H, NH, ZH, along, F, m, cols, L5, gap, dbg=dbg, fid=fid)
+    if dbg is not None:
+        dbg.update(H=H, box=box, final=layers["hand"].copy())
     if wrist_blend:
         _wrist_blend(layers["hand"], H, B["parts"][view].get(f"{arm}.lower"), gx, gy, along, F, m, cols)
     if keep is not None:

@@ -185,3 +185,20 @@ def test_swapped_wrist_sits_on_template_wrist():
     F = dict(W=W, a=a, c=hp._perp(a), end=np.array(m["end"]), t=np.array(m["t"]), n=hp._perp(np.array(m["t"])),
              sa=0.3, sc=0.35)
     assert np.allclose(hp.to_canvas(F, W), m["end"])
+
+
+def test_relaxed_curl_pose_and_look6():
+    """Pass 6: relaxed_curl sits between relaxed_open and loose_fist (each finger's summed flex), the curl grows from
+    the index to the little finger, and HAND_LOOK6 draws it on both hands with the finger-id lines."""
+    meta = hp.mpfb_meta()
+    pd = meta["pose_def"]
+    assert "relaxed_curl" in meta["poses"]
+    flex = lambda p, f: sum(j[0] for j in pd[p][f])
+    for f in ("index", "middle", "ring", "pinky"):
+        assert flex("relaxed_open", f) < flex("relaxed_curl", f) < flex("loose_fist", f)
+    curl = [flex("relaxed_curl", f) for f in ("index", "middle", "ring", "pinky")]
+    assert curl == sorted(curl) and curl[0] < curl[-1]
+    L6 = hw.HAND_LOOK6
+    assert hw.by_hand(L6["pose"], "front", "L") == hw.by_hand(L6["pose"], "front", "R") == "relaxed_curl"
+    assert L6["look5b"]["fid"] and not hp.LOOK5C.get("fid") and not hw.HAND_LOOK5C["look5b"].get("fid")
+    assert {"front_L", "front_R", "back_L", "back_R"} <= set(L6["roll"])
