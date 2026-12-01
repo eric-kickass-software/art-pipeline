@@ -2,7 +2,7 @@
 figure is drawn from the template (thicker limbs, one arm swung, a long ear), and the full cut runs on the fake ComfyUI.
 Run: uv run python tests/test_puppet_cut.py"""
 import fixture_specs  # noqa: F401  (HD_SPECS: a copy of tests/fixtures/specs; before any hdart import)
-import json, os, shutil, tempfile
+import copy, hashlib, json, os, shutil, tempfile
 from pathlib import Path
 import numpy as np
 from PIL import Image
@@ -165,6 +165,19 @@ for view in ("front", "back"):
             turned = {n: cv.alpha[n][y, x] if n.startswith(k) else cv.alpha[n] for n in ov_}
             assert not (disc & ~np.any(list(turned.values()), 0)).any(), (view, k, deg, "a hole in the joint")
             assert not (turned[f"{k}.upper"] & top).any(), (view, k, deg, "the arm swings out over the shoulder top")
+# ---- (A11 order-safe) the fit never reads the draw order (FIT_ORDER, today's): with the back's near leg drawn under
+# the torso, the fit is the same, every joint and outline; only the cut changes: the torso, now on top, owns the near
+# hip disc, and nothing is lost
+NEW_BACK = ["armA.hand", "armA.lower", "armA.upper", "legA.hand", "legA.lower", "legA.upper", "legB.hand", "legB.lower",
+            "legB.upper", "torso", "head", "armB.hand", "armB.lower", "armB.upper"]
+assert pc.fit_order(spec["views"]["back"]["order"]) == list(pc.FIT_ORDER) == spec["views"]["back"]["order"] == pc.fit_order(NEW_BACK)
+assert pc.fit_order(["zz", "head", "aa", "torso"]) == ["torso", "head", "aa", "zz"]   # other names: after, sorted
+spec_nb = copy.deepcopy(spec); spec_nb["views"]["back"]["order"] = NEW_BACK
+cn = pc.cut_view(spec_nb, "back", figure("back")[0])   # cv: the back cut above, today's order
+strip_ = lambda V: {k: v for k, v in V.items() if k not in ("order", "discs")}
+assert strip_(cn.V) == strip_(cv.V) and cn.scores == cv.scores and cn.V["order"] == NEW_BACK, "the fit moved with the order"
+assert cv.V["discs"]["legB"]["over"] == "legB.upper" and cn.V["discs"]["legB"]["over"] == "torso"
+assert (cv.own["legB.upper"] & cn.own["torso"]).sum() > 5000 and pc.rebuilt_error(cn) == 0
 dc = pc.disc_colours(cut)   # the hidden part of a disc under the part on top: the lower part's own colours, no tint
 for k, dk in cut.V["discs"].items():
     n = dk["under"]; top_ = f"{k}.upper" if order.index(f"{k}.upper") > order.index("torso") else "torso"
@@ -423,6 +436,37 @@ except RuntimeError:
 ppt.render_previews = real_rp
 cf = ppt.state("human.male")["candidates"][-1]
 assert cf["progress"]["stage"] == "failed" and "previews broke" in cf["progress"]["error"] and {"meta.json", "template.json"} <= set(cf["files"])
+
+# ---- (A11 order-safe) a proposal is keyed on the view in the fit's order: today's template keys as it always did (the
+# view as it is), so kept fits and saved joints stay current; a reordered back keeps the key, so a re-cut takes the kept
+# fit (no fit runs) and cuts it in the new order. A cut keeps the order it was cut in; a painted candidate takes the
+# Template's current order
+def key_before(sp, v, path, h=1.0):   # proposal_key as it was before the fit's order
+    k = hashlib.sha1(Path(path).read_bytes()); k.update(json.dumps(sp["views"][v], sort_keys=True).encode())
+    k.update(f"|{v}|{float(h)}|{pc.fit_code()}".encode()); return k.hexdigest()[:16]
+
+
+src = pc.figures("human.male")
+for v in ("front", "back"):
+    assert pc.proposal_key(spec, v, src[v]) == key_before(spec, v, src[v]) == pc.proposal_key(spec_nb, v, src[v])
+assert pc.proposal_for(spec, "back", src["back"])["V"]["order"] == list(pc.FIT_ORDER)
+assert ppt.template_for(cd) == tpl, "today (stored order == the Template's) a cut comes back as written"
+real_load = pt.load; pt.load = lambda: copy.deepcopy(spec_nb)   # Eric moves the back's near leg under the torso
+try:
+    cid4 = pc.cut("human.male", seed=7); cd4 = ppt.out_dir("human.male") / cid4
+    t4 = json.loads((cd4 / "template.json").read_text(encoding="utf-8")); m4 = json.loads((cd4 / "meta.json").read_text(encoding="utf-8"))
+    assert not fits_run, "a reorder doesn't fit again"
+    assert t4["views"]["back"]["order"] == NEW_BACK and t4["views"]["front"]["order"] == spec["views"]["front"]["order"]
+    assert t4["views"]["back"]["discs"]["legB"]["over"] == "torso" and m4["rebuilt_error"] == {"front": 0, "back": 0}
+    assert {k: v for k, v in t4["views"]["back"].items() if k not in ("order", "discs")} == \
+        {k: v for k, v in t3["views"]["back"].items() if k not in ("order", "discs")}, "same kept fit, same joints"
+    assert ppt.template_for(cd)["views"]["back"]["order"] == spec["views"]["back"]["order"], "an old cut keeps its order"
+    assert ppt.template_for(cd4)["views"]["back"]["order"] == NEW_BACK
+    pd = tmp / "painted"; pd.mkdir(); tp = copy.deepcopy(tpl); tp["from"] = {"build": "human.male"}   # a painted candidate
+    (pd / "template.json").write_text(json.dumps(tp), encoding="utf-8")
+    assert ppt.template_for(pd)["views"]["back"]["order"] == NEW_BACK, "a paint takes the Template's order"
+finally:
+    pt.load = real_load
 pc.fit_view = real_fit
 fake.stop()
 shutil.rmtree(tmp, ignore_errors=True)
