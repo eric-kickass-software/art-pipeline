@@ -1168,7 +1168,7 @@ def toon(B, view, arm, m, R, F, cols=None, details=True, wrist_blend=False, keep
             gap = gap & H2
             H = H2
         if L5.get("l8"):                                    # pass 8: no new holes (a tapered finger side enclosed)
-            new = ~H & ~_outside(H) & _outside(H0)
+            new = ~H & ~_outside(_dil(H, 2)) & _outside(H0)       # (grown: a hole leaking out diagonally counts)
             if new.any():
                 ZH = np.where(H, ZH, 0.0)
                 for arr in [NH, ZH] + [a for a in (D, K, fid) if a is not None]:
