@@ -228,8 +228,13 @@ HAND_LOOK6 = dict(HAND_LOOK5C, pose="relaxed_curl", fit_pose="relaxed_curl", loo
 # the four fingers' boundaries always lined and no shadow islands (hp.LOOK6B)
 HAND_LOOK6B = dict(HAND_LOOK6, pose="relaxed_hang", fit_pose="relaxed_hang", look5b=dict(hp.LOOK6B),
                    # near hands: front_L, back_R; far hands: front_R, back_L
-                   roll={"*": {"front_L": 45.0, "front_R": -30.0, "back_R": -30.0, "back_L": 30.0}},
-                   pitch={"*": {"front_L": 0.0, "front_R": -20.0, "back_R": 20.0, "back_L": 0.0}})
+                   # (human.male's picks, front near from the top three: roll 30 pitch -20, three gap lines at 1x against
+                   # two at roll 45 pitch 0; halforc.male: its own top picks; elf.female: human.male's views, its sweep
+                   # not finished in pass 6b's time box)
+                   roll={"*": {"front_L": 30.0, "front_R": -30.0, "back_R": -30.0, "back_L": 30.0},
+                         "halforc.male": {"front_L": 45.0, "front_R": -30.0, "back_R": -30.0, "back_L": 75.0}},
+                   pitch={"*": {"front_L": -20.0, "front_R": -20.0, "back_R": 20.0, "back_L": 0.0},
+                          "halforc.male": {"front_L": -20.0, "front_R": 0.0, "back_R": 20.0, "back_L": 20.0}})
 
 
 def per_build(x, build):
