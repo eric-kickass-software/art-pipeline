@@ -50,8 +50,18 @@ FOLD_TOP = "upper"        # which bone's triangles win where the bent limb overl
 # "angle" (the limb's top turns about the pivot by a weighted angle: the radius holds, so a far raise doesn't smear)
 # or "linear" (plain blend of the positions, like the old soft root); patch: the radius (x the disc's R) of the
 # torso's own pixels around the pivot that the limb carries over the stiff torso (0 = limb pixels only).
+# Pass 4: radial / hold / combine (the round zone, `pin_weight`); cover: the radius (x the joint's R) of a disc of the
+# torso's own pixels, those the torso shows at rest, drawn again over a limb that is drawn after the torso (so that
+# limb's top goes under the buttock / briefs as it swings; at rest it changes nothing); soft: that disc's soft edge
+# (x R); under: the preview draws the whole limb just before the torso instead of at its template place.
 PIN = dict(pin=1.0, reach=1.0, side="body", inner=0.4, outer=1.2, fall=0.7, fall_from=45.0, grow=0.0, mode="angle",
-           patch=0.0)
+           patch=0.0, radial=0.0, combine="max", hold=0.0, cover=0.0, soft=0.35, under=False)
+# The legs' dials over PIN (the shoulders keep PIN), by view and by whether the leg is drawn under (before) or over
+# (after) the torso in the template. Front: the near thigh comes toward the viewer, so it stays over the briefs and
+# its briefs leg turns with it (a small round zone only). Back: the leg drawn over the torso goes under the buttock
+# (the torso cover) and holds its top round the pivot (it may own a buttock, as halforc.male's cut does).
+PIN_LEG = {("front", "under"): dict(radial=1.5), ("front", "over"): dict(radial=1.5),
+           ("back", "under"): dict(radial=1.5), ("back", "over"): dict(radial=2.0, hold=0.4, cover=2.0)}
 
 
 def hard_alpha(rgba):
@@ -259,12 +269,15 @@ def wrap(a):
 
 
 def pin_weight(Vt, ch, hw, angle, pin=1.0, reach=1.0, side=None, inner=1.0, outer=1.0, fall=0.0, grow=0.0,
-               body=None, fall_from=45.0, **_):
+               body=None, fall_from=45.0, radial=0.0, combine="max", hold=0.0, **_):
     """The torso's share g per rest-pose vertex: `pin` at and above the pivot, fading to 0 at `reach` pivot radii down
     the upper bone (each scaled by the pose: `angle` = the upper's turn against the torso, radians). With a side rule
     the zone is inner x reach wide on the inside (the side the limb turns toward for "turn", the side facing `body`,
     the torso's centre, for "body") and outer x reach on the other side, interpolated across the limb's width hw.
-    `fall` of the pin is let go between `fall_from` and 120 degrees (a walk's swing keeps the whole pin)."""
+    `fall` of the pin is let go between `fall_from` and 120 degrees (a walk's swing keeps the whole pin).
+    `radial` > 0 (A11.15 pass 4): a round zone, `pin` at the pivot fading to 0 at `radial` pivot radii from it (the side
+    rule scales it the same way), the whole pin held out to `hold` x that radius; `combine` "max" keeps the larger of
+    the two zones, "radial" uses the round one only."""
     P0, d0 = ch["P"][0], ch["d"][0]
     q = Vt - P0
     s0 = q @ d0
@@ -278,10 +291,17 @@ def pin_weight(Vt, ch, hw, angle, pin=1.0, reach=1.0, side=None, inner=1.0, oute
         sg = 1 if angle > 0 else -1          # rotating by +a turns d0 toward r90 (y down)
     elif side == "body" and body is not None:
         sg = 1 if (np.asarray(body) - P0) @ r90 > 0 else -1
+    k = 1.0
     if sg:
         t = np.clip(sg * (q @ r90) / hw, -1, 1) * 0.5 + 0.5          # 1 = inside
-        r = r * (outer + (inner - outer) * t)
-    return p * (1 - smooth(s0 / np.maximum(r, 1e-3)))
+        k = outer + (inner - outer) * t
+    g = p * (1 - smooth(s0 / np.maximum(r * k, 1e-3)))
+    if radial and radial > 0:
+        rr = radial * ch["R"] * (1 + grow * min(a, math.pi) / (math.pi / 2)) * k
+        h = min(max(hold, 0.0), 0.95)
+        gr = p * (1 - smooth((np.linalg.norm(q, axis=1) - h * rr) / np.maximum((1 - h) * rr, 1e-3)))
+        g = gr if combine == "radial" else np.maximum(g, gr)
+    return g
 
 
 def pin_strip_mesh(al, ch, w, z1, sections=8, stiff=6, across=3, pin_sections=6, margin=1.5):
@@ -352,7 +372,8 @@ class PinnedLimb(Limb):
         self.radius = max(4.0, half_width(al, ch["P"][1], ch["n"]))
         self.hw = max(4.0, half_width(al, ch["P"][0], ch["d"][0]))
         pz = self.pin
-        z1 = pz["reach"] * ch["R"] * max(1.0, pz["outer"] if pz["side"] else 1.0) * (1 + pz["grow"])
+        z1 = max(pz["reach"], pz.get("radial") or 0.0) * ch["R"] * max(1.0, pz["outer"] if pz["side"] else 1.0) \
+            * (1 + pz["grow"])
         self.V, self.T = pin_strip_mesh(al, ch, max(blend, 0.05) * max(1.0, self.outer) * self.radius, z1, sections,
                                         stiff, across)
         self.blend, self.root = blend, 0.0
@@ -427,6 +448,20 @@ def transforms_par(par):
     return lambda v: p1 + (v - p0) @ R.T
 
 
+def draw_soft(canvas, rgba, p0, p1, theta):
+    """`pp.draw_rigid` with the piece's alpha as a blend (the torso cover's soft edge): canvas = a x piece + (1 - a) x
+    canvas; where the canvas is empty the piece's pixel is taken when a > 0.5."""
+    c, s = math.cos(theta), math.sin(theta)
+    tx = p0[0] - (c * p1[0] + s * p1[1]); ty = p0[1] - (-s * p1[0] + c * p1[1])
+    arr = np.asarray(Image.fromarray(rgba).transform((rig.PX, rig.PX), Image.AFFINE, (c, s, tx, -s, c, ty),
+                                                     resample=Image.NEAREST))
+    a = arr[..., 3:].astype(np.float32) / 255.0
+    full = canvas[..., 3:] > 0
+    mix = np.where(full, a * arr[..., :3] + (1 - a) * canvas[..., :3], np.where(a > 0.5, arr[..., :3], canvas[..., :3]))
+    canvas[..., :3] = np.round(mix).astype(np.uint8)
+    canvas[..., 3] = np.where(full[..., 0] | (a[..., 0] > 0.5), 255, canvas[..., 3])
+
+
 def raster(canvas, src, Vs, Vd, T, rank):
     """Inverse-map every triangle (source verts Vs -> posed verts Vd, canvas px) with nearest sampling; where triangles
     overlap (the inside of a bent joint), the higher rank wins; transparent source pixels never cover anything."""
@@ -487,21 +522,77 @@ class Puppet:
         self.layers = self._draw_order()
         self._joined = {k: L.img for k, L in self.limbs.items()}
         self.plimbs = None
+        self.covers = {}
 
     def set(self, blend, root):
         for L in self.limbs.values():
             L.set_weights(blend, root)
 
-    def set_pin(self, **pin):
-        """Build the pinned limbs (PIN's dials, overridden by `pin`)."""
+    def set_pin(self, arm=None, hip=None, **pin):
+        """Build the pinned limbs: the arms with PIN + `pin` + `arm`, the legs with PIN + PIN_LEG[view, under / over]
+        + `pin` + `hip`."""
         V = self.spec["views"][self.view]; discs = V.get("discs", {})
         torso = self.rigid.get("torso")
         body = None
         if torso is not None:
             ys, xs = np.nonzero(torso[..., 3] > 0); body = (float(xs.mean()), float(ys.mean()))
-        self.plimbs = {k: PinnedLimb(self._joined[k], chain(V, k), torso, discs.get(k, {}).get("R"), body, pin)
+        names = [p for _, p in self.layers]
+        ti = names.index("torso") if "torso" in names else -1
+        leg = {k: PIN_LEG.get((self.view, "over" if names.index(k) > ti else "under"), {}) for k in LIMBS}
+        dials = {k: {**PIN, **(leg[k] if k.startswith("leg") else {}), **pin,
+                     **((hip if k.startswith("leg") else arm) or {})} for k in LIMBS}
+        self.plimbs = {k: PinnedLimb(self._joined[k], chain(V, k), torso, discs.get(k, {}).get("R"), body, dials[k])
                        for k in LIMBS}
+        self.covers = {}
+        if torso is not None and any(L.pin["cover"] > 0 for L in self.plimbs.values()):
+            vis = self.layer_map(flex_pose(self.B, self.view, 0.0), pinned=False) == self._layer_id("torso")
+            yy, xx = np.mgrid[0:vis.shape[0], 0:vis.shape[1]]
+            ti = [i for i, (kind, p) in enumerate(self.layers) if p == "torso"][0]
+            for k, L in self.plimbs.items():
+                li = [i for i, (kind, p) in enumerate(self.layers) if p == k][0]
+                if L.pin["cover"] <= 0 or li < ti or L.pin["under"]:
+                    continue
+                R = L.ch["R"]; P0 = L.ch["P"][0]
+                d = np.sqrt((xx + 0.5 - P0[0]) ** 2 + (yy + 0.5 - P0[1]) ** 2)
+                soft = max(L.pin["soft"] * R, 1e-3)
+                m = (1 - smooth((d - (L.pin["cover"] * R - soft)) / soft)) * vis
+                if m.any():
+                    img = torso.copy(); img[..., 3] = (m * 255).astype(np.uint8)
+                    self.covers[k] = img
         return self
+
+    def _layer_id(self, p):
+        return 1 + [q for _, q in self.layers].index(p)
+
+    def layer_map(self, T, pinned=True):
+        """Which layer (1 + its index in `layers`, 0 = none) shows at each canvas px in pose T."""
+        if pinned and self.plimbs is None:
+            self.set_pin()
+        def tag(img, i):
+            out = np.zeros_like(img); a = img[..., 3] > 0; out[a] = (i, 0, 0, 255); return out
+        saved = (dict(self.rigid), {k: L.img for k, L in self.limbs.items()},
+                 {k: L.img for k, L in (self.plimbs or {}).items()}, dict(getattr(self, "covers", {})))
+        try:
+            for i, (kind, p) in enumerate(self.layers):
+                if kind == "part":
+                    self.rigid[p] = tag(self.rigid[p], i + 1)
+                else:
+                    self.limbs[p].img = tag(self.limbs[p].img, i + 1)
+                    if self.plimbs:
+                        self.plimbs[p].img = tag(self.plimbs[p].img, i + 1)
+            ti = self._layer_id("torso") if "torso" in self.rigid else 0
+            for k, c in saved[3].items():
+                self.covers[k] = np.where((c[..., 3:] > 127), np.array([ti, 0, 0, 255], np.uint8), 0).astype(np.uint8)
+            cv = self.render(T, pinned=pinned)
+        finally:
+            self.rigid = saved[0]
+            for k, im in saved[1].items():
+                self.limbs[k].img = im
+            for k, im in saved[2].items():
+                self.plimbs[k].img = im
+            if saved[3]:
+                self.covers = saved[3]
+        return np.where(cv[..., 3] > 0, cv[..., 0], 0).astype(int)
 
     def _draw_order(self):
         """The template's order with each limb's upper + lower replaced by its mesh. When the two are neighbours (as
@@ -533,7 +624,16 @@ class Puppet:
             return cv
         if pinned and self.plimbs is None:
             self.set_pin()
-        for kind, p in self.layers:
+        layers = self.layers
+        if pinned and any(L.pin["under"] for L in self.plimbs.values()) and ("part", "torso") in layers:
+            moved = [("limb", k) for k, L in self.plimbs.items() if L.pin["under"]]
+            layers = []
+            for e in self.layers:
+                if e == ("part", "torso"):
+                    layers += moved
+                if e not in moved:
+                    layers.append(e)
+        for kind, p in layers:
             if kind == "part":
                 pp.draw_rigid(cv, self.rigid[p], *T[p])
                 if pinned and p == "torso":
@@ -541,6 +641,8 @@ class Puppet:
                         L.draw_patch(cv, bone_par(T, k))
             elif pinned:
                 self.plimbs[p].draw_pinned(cv, bone_par(T, p))
+                if p in self.covers:
+                    draw_soft(cv, self.covers[p], *T["torso"])
             else:
                 self.limbs[p].draw(cv, transforms(T, p))
         return cv
@@ -690,7 +792,7 @@ def bend_preview(build: str, cid: str, view: str = "front", clip: str = "walk", 
                  pinned: bool = False) -> Path:
     """The stiff | bending gif of one candidate and view ("walk": the preview's walk, "flex": elbows and knees
     0 -> 90 -> 0 degrees, "raise": arms sideways to 120 degrees and a thigh lift); `pinned` adds a third panel, the
-    pinned limbs (PIN). Rendered on first request into `out` (default: the cache), never into the candidate folder.
+    pinned limbs (PIN; the legs PIN_LEG). Rendered on first request into `out` (default: the cache), never into the candidate folder.
     Returns the gif's path."""
     if view not in ("front", "back") or clip not in CLIPS:
         raise ValueError(f"view must be front/back and clip one of {CLIPS}")
