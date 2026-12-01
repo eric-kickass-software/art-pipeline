@@ -146,6 +146,18 @@ for view in ("front", "back"):
     assert (P.render(rest, pinned=True) == P.render(rest)).all(), f"{view}: the pin changes the rest pose"
     P.set_pin(patch=1.6)
     assert (P.render(rest, pinned=True) == P.render(rest)).all(), f"{view}: the torso patch changes the rest pose"
+    # pass 4: the torso cover, a round zone and the near leg under the torso: the cover and the round zone keep the rest
+    # pose; the chosen legs (PIN_LEG) cover only a back-view leg drawn after the torso
+    P.set_pin(hip=dict(cover=2.0, radial=2.5, hold=0.5))
+    assert (P.render(rest, pinned=True) == P.render(rest)).all(), f"{view}: the cover / round zone changes the rest"
+    P.set_pin()
+    names = [p for _, p in P.layers]
+    over = {k for k in ("legA", "legB") if names.index(k) > names.index("torso")}
+    assert set(P.covers) == (over if view == "back" else set()), (view, set(P.covers))
+    lm = P.layer_map(rest)
+    assert ((lm > 0) == (P.render(rest)[..., 3] > 0)).all() and (lm == P._layer_id("torso")).any()
+    P.set_pin(hip=dict(under=True))
+    P.render(rest, pinned=True)          # the order change runs (it may show at rest: it is a preview-only comparison)
     P.set_pin()
     Tr = pb.clip_poses(P, "raise")[pb.hardest(P, "raise")][0]
     for k, L in P.plimbs.items():
@@ -155,6 +167,10 @@ for view in ("front", "back"):
 assert _h.hexdigest() == "49fd2c3575327e383f7b4042b64f07594f455cea", "the bending renders changed"
 assert np.allclose(pb.pin_weight(np.array([[200., 100.], [200., 125.], [200., 160.]]), ch, 18, 0.0), [1, 0, 0]), \
     "pin 1 at the pivot, 0 one pivot radius down"
+_q = np.array([[200., 100.], [200., 120.], [220., 100.], [200., 130.], [200., 145.]])
+assert np.allclose(pb.pin_weight(_q, ch, 18, 0.0, radial=2.0, hold=0.5, combine="radial"), [1, 1, 1, 0.5, 0]), \
+    "round zone: whole pin to hold x radius, round (sideways as down), 0 at the radius"
+assert np.allclose(pb.pin_weight(_q[:1], ch, 18, 0.0, radial=2.0, pin=0.6), [0.6]), "the round zone scales with pin"
 
 blob = ops.call("character.bend_preview", {"build": build, "candidate": cid, "view": "back", "clip": "flex"})
 assert isinstance(blob, ops.Blob) and blob.content_type == "image/gif" and blob.data[:6] == b"GIF89a"
