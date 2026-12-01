@@ -8,7 +8,7 @@
   "back": "candidates/human/unisex/back_s12_1792726886.png"
  },
  "made": 1792826578,
- "edited": 1793526109,
+ "edited": 1796103170,
  "views": {
   "front": {
    "joints": {
@@ -2138,10 +2138,10 @@
     "legA.hand",
     "legA.lower",
     "legA.upper",
-    "torso",
     "legB.hand",
     "legB.lower",
     "legB.upper",
+    "torso",
     "head",
     "armB.hand",
     "armB.lower",
