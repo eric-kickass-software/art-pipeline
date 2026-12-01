@@ -263,6 +263,34 @@ for k in ("armA", "armB", "legA", "legB"):
         assert len(z) > 10 and (((z - J2("crotch")) * np.conj(nrm)).real >= -1.5).all(), k
         assert (((zl - J2("crotch")) * np.conj(nrm)).real >= -1.5).all(), k
 
+# ---- (A11 orphans) the torso takes the crotch's side of a thigh (past its disc, on the leg's side of the crease) only
+# down to the crotch: below it the thigh's inner side, outline and all, is the thigh's. A strip of it on the torso stayed
+# hanging from the crotch while the thigh swung away (human.male's walk; before: about 2300 torso px below the crotch)
+for cv in (cut, c2):
+    Jc = lambda n, cv=cv: complex(*(rig.joint(cv.V, n) * S)); dn = unit(Jc("pelvis") - Jc("neck")); cr = Jc("crotch")
+    ys_, xs_ = np.nonzero(cv.own["torso"]); zt = xs_ + 1j * ys_
+    for k in ("legA", "legB"):
+        p = Jc(f"{k}.pivot"); nrm = unit(p - cr) * 1j; nrm = nrm if ((Jc(f"{k}.mid") - p) * np.conj(nrm)).real >= 0 else -nrm
+        side = ((zt - cr) * np.conj(dn)).imag * ((p - cr) * np.conj(dn)).imag > 0   # (that leg's side of the crotch;
+        ahead = ((zt - p) * np.conj(Jc(f"{k}.mid") - p)).real >= 0   # behind the pivot: the outer hip, A11.18's arc)
+        z = zt[(((zt - p) * np.conj(nrm)).real > 1.5) & (np.abs(zt - p) > cv.V["discs"][k]["R"] * S + 1) & side & ahead]
+        assert not ((((z - cr) * np.conj(dn)).real > 1).any()), (k, int(((((z - cr) * np.conj(dn)).real > 1)).sum()))
+# (orphans() isn't asked to be 0 here: on these stand-ins it also counts the thigh's own inner outline along the torso's
+# hip disc, and the torso's outer-hip outline beside a thigh on top's disc: thin, but each moves with its own part)
+
+# orphans() itself, on a synthetic cut: part A a band with a strip 3 px wide hanging from it into part B (a spur), and
+# a speck of A inside B (an island); a strip hugging a round joint's disc is a rim, not a spur
+from types import SimpleNamespace
+fgs = np.zeros((200, 200), bool); fgs[40:160, 40:160] = True
+oa = np.zeros_like(fgs); oa[40:100, 40:160] = True; oa[100:150, 98:101] = True; oa[120:124, 130:134] = True
+rgbs = np.full((200, 200, 3), 200, np.uint8); rgbs[fgs & ~imageops.erode_cross(fgs, 3)] = 30
+fake = SimpleNamespace(fg=fgs, rgb=rgbs, own={"A": oa, "B": fgs & ~oa}, V={"order": ["A", "B"], "discs": {}})
+o = pc.orphans(fake, r=2)
+assert o["A"]["spur"] == 150 and o["A"]["island"] == 16 and o["B"]["spur"] == 0 and o["B"]["island"] == 0, o
+assert o["A"]["mask"][100:150, 98:101].all() and o["A"]["mask"].sum() == 166 and not o["A"]["mask"][50:90, 50:150].any()
+sf = 200 / rig.PX; fake.V["discs"] = {"k": {"c": [99 / sf, 125 / sf], "R": 26 / sf}}   # (rig px, as recorded)
+o = pc.orphans(fake, r=2); assert o["A"]["spur"] == 0 and o["A"]["rim"] == 150, o
+
 # ---- the joint check: a kept proposal is cut again without a fit (the same cut as the fit's), and a moved joint moves
 # the border with it: the knee 14 rig px down, the knee's border on the new knee's line
 fits_run = []; real_fit = pc.fit_view
