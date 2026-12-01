@@ -147,13 +147,14 @@ for view in ("front", "back"):
     P.set_pin(patch=1.6)
     assert (P.render(rest, pinned=True) == P.render(rest)).all(), f"{view}: the torso patch changes the rest pose"
     # pass 4: the torso cover, a round zone and the near leg under the torso: the cover and the round zone keep the rest
-    # pose; the chosen legs (PIN_LEG) cover only a back-view leg drawn after the torso
+    # pose; a cover goes only on a leg drawn after the torso; the chosen legs (PIN_LEG) have it switched off (bend-order)
     P.set_pin(hip=dict(cover=2.0, radial=2.5, hold=0.5))
     assert (P.render(rest, pinned=True) == P.render(rest)).all(), f"{view}: the cover / round zone changes the rest"
-    P.set_pin()
     names = [p for _, p in P.layers]
     over = {k for k in ("legA", "legB") if names.index(k) > names.index("torso")}
-    assert set(P.covers) == (over if view == "back" else set()), (view, set(P.covers))
+    assert set(P.covers) == over, (view, set(P.covers))
+    P.set_pin()
+    assert not P.covers, (view, set(P.covers))
     lm = P.layer_map(rest)
     assert ((lm > 0) == (P.render(rest)[..., 3] > 0)).all() and (lm == P._layer_id("torso")).any()
     P.set_pin(hip=dict(under=True))

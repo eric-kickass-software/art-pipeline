@@ -58,10 +58,13 @@ PIN = dict(pin=1.0, reach=1.0, side="body", inner=0.4, outer=1.2, fall=0.7, fall
            patch=0.0, radial=0.0, combine="max", hold=0.0, cover=0.0, soft=0.35, under=False)
 # The legs' dials over PIN (the shoulders keep PIN), by view and by whether the leg is drawn under (before) or over
 # (after) the torso in the template. Front: the near thigh comes toward the viewer, so it stays over the briefs and
-# its briefs leg turns with it (a small round zone only). Back: the leg drawn over the torso goes under the buttock
-# (the torso cover) and holds its top round the pivot (it may own a buttock, as halforc.male's cut does).
+# its briefs leg turns with it (a small round zone only). Back: a leg drawn under the torso swings under the buttock
+# with no cover (bend-order experiment, 2026-11-30: with the back view's legB under the torso AND the figure cut with
+# that order, the cut gives the buttock and the briefs to the torso, so nothing has to be redrawn). A back leg still
+# drawn over the torso (today's template, cut with legB on top) holds its top round the pivot; the torso cover (pass 4)
+# stays in the code, switched off (cover=0; set_pin(hip=dict(cover=2.0)) brings it back).
 PIN_LEG = {("front", "under"): dict(radial=1.5), ("front", "over"): dict(radial=1.5),
-           ("back", "under"): dict(radial=1.5), ("back", "over"): dict(radial=2.0, hold=0.4, cover=2.0)}
+           ("back", "under"): dict(radial=1.5), ("back", "over"): dict(radial=2.0, hold=0.4, cover=0.0)}
 
 
 def hard_alpha(rgba):
