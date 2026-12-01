@@ -489,6 +489,21 @@ LOOK7B = dict(LOOK7, l7_blotch=True,
               l7_blotch_band=True,  # mid on the palm / back only as a band along the lines and the shadow side (the
                                     # island rule alone kept the stripes: they touch a line somewhere)
               l7_blotch_px=4.0)     # the band's width from a line (paint px; 6 brought back a patch by the knuckles)
+# pass 8: the drawn silhouette (drawn_pre, simplify_mask; work/review/2026-12-01-a11-hands-pass8): the mask edited in 2D
+# before the toon, so shading and lines follow it. 0 = off. Widths in paint px.
+LOOK8_KEYS = dict(l8=False,
+                  l8_deepen=0.0,      # each gap between two of the four fingers carved this far on toward the knuckle
+                  l8_deepen_w=1.5,    # ... this wide at the old gap's apex, narrowing to nothing
+                  l8_taper=0.0,       # each finger narrowed across its axis by a share growing from 0 at the knuckle
+                                      # to this at the tip (only its sides that face the background or another finger)
+                  l8_point=0.0,       # and by up to this much more over the last l8_point_len of its length (a tip
+                  l8_point_len=0.2,   # slightly pointed rather than round)
+                  l8_simplify=0.0)    # the outline simplified (Douglas-Peucker) with this tolerance after close_gaps
+# pass 8 (drawn_human.male.png): tapered, slightly pointed fingers and gaps closed only up to 6 paint px (7b: 10), so the
+# fingers keep a little of their silhouette gaps as the own hands do; the outline simplified at 1.5 paint px and the
+# gaps carved 10 px deeper (both barely visible at 1x, kept as harmless)
+LOOK8 = dict(LOOK7B, **dict(LOOK8_KEYS, l8=True, l8_simplify=1.5, l8_taper=0.3, l8_point=0.3, l8_deepen=10.0,
+                            l8_deepen_w=2.0), gap_px=6.0)
 
 
 def line_scale(m, L):
@@ -915,6 +930,194 @@ def notch_lines(H, along, t, m, L, with_apex=False):
     return out
 
 
+# ----------------------------------------------------------------------------- pass 8: the drawn silhouette
+_DIRS8 = ((1, 0), (1, 1), (0, 1), (-1, 1), (-1, 0), (-1, -1), (0, -1), (1, -1))     # E SE S SW W NW N NE (y down)
+_DIDX8 = {d: i for i, d in enumerate(_DIRS8)}
+
+
+def _outside(mask):
+    """The background pixels connected to the image border (bool), by a flood fill of the padded mask."""
+    im = Image.fromarray(np.pad(~mask, 1, constant_values=True).astype(np.uint8) * 255).copy()
+    ImageDraw.floodfill(im, (0, 0), 128)
+    return (np.asarray(im) == 128)[1:-1, 1:-1]
+
+
+def trace_outline(mask):
+    """The outer boundary of the component of `mask` that holds its first pixel (row-major): (N, 2) float pixel
+    centres (x, y) in order (Moore-neighbour tracing)."""
+    ys, xs = np.nonzero(mask)
+    if not len(xs):
+        return np.zeros((0, 2))
+    h, w = mask.shape
+    i = int(np.argmin(ys * w + xs))
+    start = (int(xs[i]), int(ys[i]))
+    c, b = start, 4                                     # entered from the west (the row-major first pixel's west is empty)
+    out = [start]
+    first = None
+    for _ in range(8 * mask.size):
+        nxt = None
+        for k in range(1, 9):
+            d = (b + k) % 8
+            q = (c[0] + _DIRS8[d][0], c[1] + _DIRS8[d][1])
+            if 0 <= q[0] < w and 0 <= q[1] < h and mask[q[1], q[0]]:
+                pd = _DIRS8[(b + k - 1) % 8]
+                prev = (c[0] + pd[0], c[1] + pd[1])
+                nxt = (q, _DIDX8[(prev[0] - q[0], prev[1] - q[1])])
+                break
+        if nxt is None:                                 # a single pixel
+            break
+        if c == start and first is not None and nxt[0] == first:
+            break
+        if c == start and first is None:
+            first = nxt[0]
+        c, b = nxt
+        out.append(c)
+    return np.array(out[:-1] if len(out) > 1 and out[-1] == start else out, float)
+
+
+def douglas_peucker(pts, tol):
+    """The kept indices of a closed polyline (N, 2) simplified to within tol px (Douglas-Peucker)."""
+    n = len(pts)
+    if n < 4:
+        return list(range(n))
+    i1 = int(np.argmax(np.linalg.norm(pts - pts[0], axis=1)))
+    P = np.vstack([pts, pts[:1]])
+    keep = {0, i1, n}
+    stack = [(0, i1), (i1, n)]
+    while stack:
+        a, b = stack.pop()
+        if b - a < 2:
+            continue
+        p, q = P[a], P[b]
+        seg = P[a + 1:b]
+        v = q - p
+        L = np.linalg.norm(v)
+        d = (np.abs(v[0] * (seg[:, 1] - p[1]) - v[1] * (seg[:, 0] - p[0])) / L if L > 1e-9
+             else np.linalg.norm(seg - p, axis=1))
+        j = int(np.argmax(d))
+        if d[j] > tol:
+            keep.add(a + 1 + j)
+            stack += [(a, a + 1 + j), (a + 1 + j, b)]
+    return sorted(k for k in keep if k < n)
+
+
+def _poly_fill(shape, pts):
+    im = Image.new("1", (shape[1], shape[0]), 0)
+    if len(pts) >= 3:
+        ImageDraw.Draw(im).polygon([tuple(p) for p in pts.tolist()], fill=1, outline=1)
+    return np.asarray(im).astype(bool)
+
+
+def simplify_mask(H, tol):
+    """Pass 8 (l8_simplify): the mask's outline (and its holes' outlines) as Douglas-Peucker polygons within tol px,
+    refilled: finger sides become straight segments with a corner at each bend. Other pieces of H stay as they are."""
+    pts = trace_outline(H)
+    if len(pts) < 8:
+        return H
+    poly = pts[douglas_peucker(pts, tol)]
+    out = _poly_fill(H.shape, poly)
+    reach = _dil(out, tol + 2)
+    out |= H & ~reach                                   # pieces apart from the main one
+    holes = ~H & ~_outside(H) & out
+    small = holes[::SS, ::SS]
+    if small.any():
+        for c in _components(small):
+            if len(c) < 2:
+                continue
+            hm = np.zeros_like(small); hm[c[:, 1].astype(int), c[:, 0].astype(int)] = True
+            hb = _dil(np.repeat(np.repeat(hm, SS, 0), SS, 1)[:H.shape[0], :H.shape[1]], SS) & holes
+            hp_ = trace_outline(hb) if hb.any() else np.zeros((0, 2))
+            if len(hp_) >= 4:
+                out &= ~_poly_fill(H.shape, hp_[douglas_peucker(hp_, tol)])
+    return out
+
+
+def _finger_frame(P, palm_c):
+    """A finger's pixel set P ((N, 2) x, y) -> (centre, unit axis from the knuckle toward the tip, unit across)."""
+    c0 = P.mean(0)
+    w, V = np.linalg.eigh(np.cov((P - c0).T))
+    ax = V[:, np.argmax(w)]
+    s = (P - c0) @ ax
+    if palm_c is not None and np.linalg.norm(P[np.argmax(s)] - palm_c) < np.linalg.norm(P[np.argmin(s)] - palm_c):
+        ax = -ax
+    return c0, ax, np.array([-ax[1], ax[0]])
+
+
+def taper_fingers(H, fid, k_tip, point=0.0, point_len=0.2, ids=(2, 3, 4, 5)):
+    """Pass 8 (l8_taper): the pixels (SS grid) to take off each finger so it narrows from 0 at its knuckle end to k_tip
+    (share of its half-width) at its tip, plus up to `point` more over the last point_len of its length; per slice
+    across the finger's axis, only a side whose edge faces the background or another finger gives (a side against the
+    palm stays, else the palm would show a gap)."""
+    rm = np.zeros_like(H)
+    palm = H & (fid == 0)
+    palm_c = np.argwhere(palm)[:, ::-1].mean(0) if palm.any() else None
+    h, w = H.shape
+    step = 2 * SS
+    for i in ids:
+        ys, xs = np.nonzero(H & (fid == i))
+        if len(xs) < 40 * SS:
+            continue
+        P = np.stack([xs, ys], 1).astype(float)
+        c0, ax, cr = _finger_frame(P, palm_c)
+        s = (P - c0) @ ax; c = (P - c0) @ cr
+        s0, s1 = s.min(), s.max()
+        u = (s - s0) / max(1e-6, s1 - s0)
+        k = k_tip * u + point * np.clip((u - (1 - point_len)) / max(1e-6, point_len), 0, 1) ** 2
+        bins = np.floor((s - s0) / step).astype(int)
+        for bi in np.unique(bins):
+            sel = bins == bi
+            lo, hi = c[sel].min(), c[sel].max()
+            mid, half = (lo + hi) / 2, (hi - lo) / 2
+            if half < SS:
+                continue
+            for side, edge in ((1, hi), (-1, lo)):
+                sm = s[sel].mean()
+                q = c0 + ax * sm + cr * (edge + side * 1.5 * SS)
+                qx, qy = int(round(q[0])), int(round(q[1]))
+                if 0 <= qx < w and 0 <= qy < h and H[qy, qx] and fid[qy, qx] in (0,):
+                    continue                            # against the palm: this side stays
+                on = sel & ((c - mid) * side > 0) & (np.abs(c - mid) > half * (1 - k))
+                rm[ys[on], xs[on]] = True
+    return rm
+
+
+def deepen_gaps(H, fid, along, m, px, w_px, kn=0.42):
+    """Pass 8 (l8_deepen): the pixels (SS grid) to carve so each gap between two neighbouring fingers runs px paint px
+    farther toward the knuckle along their id boundary, w_px wide at the old apex narrowing to nothing."""
+    rm = np.zeros_like(H)
+    bg = _dil(~H, 1.5 * SS)
+    for i, j in ((2, 3), (3, 4), (4, 5)):
+        fi, fj = H & (fid == i), H & (fid == j)
+        Bd = (fi & _dil(fj, SS)) | (fj & _dil(fi, SS))
+        Bd &= along > 0.8 * kn * m["own_l"]
+        mouth = Bd & bg
+        if not mouth.any():
+            continue
+        a0 = float(along[mouth].min())
+        n = 4
+        for t in range(n):                              # tapering bands from the apex toward the knuckle
+            lo_a, hi_a = a0 - px * (t + 1) / n, a0 - px * t / n + (1.0 if t == 0 else 0.0)
+            seg = Bd & (along >= lo_a) & (along <= hi_a)
+            r = max(0.0, w_px * SS / 2 * (1 - t / n) - 0.5)
+            rm |= _dil(seg, r) & (fi | fj)
+    return rm
+
+
+def drawn_pre(H, fid, along, m, L, dbg=None):
+    """Pass 8: the drawn-silhouette edits before close_gaps (deepened gaps, tapered fingers), removals only; pixels a
+    removal would leave enclosed (not reaching the background) stay. Returns the new H."""
+    rm = np.zeros_like(H)
+    if L.get("l8_deepen", 0) > 0:
+        rm |= deepen_gaps(H, fid, along, m, L["l8_deepen"], L.get("l8_deepen_w", 1.5), L.get("knuckle", 0.42))
+    if L.get("l8_taper", 0) > 0 or L.get("l8_point", 0) > 0:
+        rm |= taper_fingers(H, fid, L.get("l8_taper", 0.0), L.get("l8_point", 0.0), L.get("l8_point_len", 0.2))
+    H2 = H & ~rm
+    H2 |= H & ~_outside(H2)                             # enclosed: back
+    if dbg is not None:
+        dbg["l8_removed"] = H & ~H2
+    return H2
+
+
 def toon(B, view, arm, m, R, F, cols=None, details=True, wrist_blend=False, keep=None, inner=INNER_LW, valley=VALLEY,
          look5b=None, dbg=None):
     """One hand's layers on the paint canvas (RGBA uint8 each): hand (whole), and for a grip: under, weapon, fingers
@@ -944,6 +1147,10 @@ def toon(B, view, arm, m, R, F, cols=None, details=True, wrist_blend=False, keep
     L5 = fid = None
     if look5b is not None and look5b is not False:
         L5 = dict(LOOK5B, **look5b) if isinstance(look5b, dict) else LOOK5B
+        H0 = H
+        if L5.get("l8") and "f" in R:                       # pass 8: deepened gaps, tapered fingers (removals)
+            fid0, = _sample(F, box, [R["f"]], res)
+            H = drawn_pre(H, fid0, along, m, L5, dbg)
         H, NH, ZH, gap = close_gaps(H, NH, ZH, along, F, m, L5)
         if D is not None:
             for arr in (D, K):
@@ -951,6 +1158,22 @@ def toon(B, view, arm, m, R, F, cols=None, details=True, wrist_blend=False, keep
         if L5.get("fid") and "f" in R:
             fid, = _sample(F, box, [R["f"]], res)
             _fill_from(fid, H & ~gap, gap, 2 * L5["gap_px"] * SS + 2)
+        if L5.get("l8") and L5.get("l8_simplify", 0) > 0:  # pass 8: the outline as straight segments
+            H2 = simplify_mask(H, L5["l8_simplify"] * SS)
+            add = H2 & ~H
+            if add.any():
+                ZH = np.where(H, ZH, 0.0)
+                for arr in [NH, ZH] + [a for a in (D, K, fid) if a is not None]:
+                    _fill_from(arr, H, add, 4 * L5["l8_simplify"] * SS + 4)
+            gap = gap & H2
+            H = H2
+        if L5.get("l8"):                                    # pass 8: no new holes (a tapered finger side enclosed)
+            new = ~H & ~_outside(H) & _outside(H0)
+            if new.any():
+                ZH = np.where(H, ZH, 0.0)
+                for arr in [NH, ZH] + [a for a in (D, K, fid) if a is not None]:
+                    _fill_from(arr, H, new, 8 * SS)
+                H = H | new
         in_ss = max(1.5, in_ss * line_scale(m, L5))         # pass 5c: thinner inner lines on a thinner hand
     no_inner = np.zeros_like(H) if fid is not None else None   # pass 6: finger_lines replace them
     layers = {"hand": _shade(H, NH, ZH, cols, lw_ss, in_ss, D=D, K=K, valley=valley, dbg=dbg, inner_mask=no_inner)}
@@ -959,7 +1182,7 @@ def toon(B, view, arm, m, R, F, cols=None, details=True, wrist_blend=False, keep
     elif L5 is not None:
         _look5b(layers["hand"], H, NH, ZH, along, F, m, cols, L5, gap, dbg=dbg, fid=fid)
     if dbg is not None:
-        dbg.update(H=H, box=box, final=layers["hand"].copy())
+        dbg.update(H=H, box=box, final=layers["hand"].copy(), fid=fid)
     if wrist_blend:
         _wrist_blend(layers["hand"], H, B["parts"][view].get(f"{arm}.lower"), gx, gy, along, F, m, cols)
     if keep is not None:

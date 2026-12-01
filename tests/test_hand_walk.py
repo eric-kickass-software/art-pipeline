@@ -236,3 +236,9 @@ def test_look7b_keeps_look7_and_moves_the_elf_front_near_view():
     assert L["look5b"]["l7_blotch"] and L["tones"] == dict(min_step=18.0)
     for k in ("halforc.male", "human.male"):
         assert hw.per_build(L["roll"], k) == hw.per_build(L7["roll"], k)
+
+
+def test_look8_keeps_look7b_views_and_tones():
+    L, L8 = hw.HAND_LOOK7B, hw.HAND_LOOK8
+    assert L8["look5b"]["l8"] and not L["look5b"].get("l8")
+    assert all(L8[k] == L[k] for k in L if k != "look5b")

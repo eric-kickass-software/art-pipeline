@@ -285,8 +285,9 @@ def mpfb_meta(blend):
     return json.load(open(os.path.splitext(blend)[0] + ".json", encoding="utf-8"))
 
 
-def mpfb_load(blend, variant):
-    """Append hand.<variant> and rig.<variant> from the .blend; returns (mesh, armature)."""
+def mpfb_load(blend, variant, subsurf=1):
+    """Append hand.<variant> and rig.<variant> from the .blend; returns (mesh, armature). subsurf (pass 8, jobs.json
+    "subsurf"): the subdivision level (1 as before)."""
     names = [f"hand.{variant}", f"rig.{variant}"]
     with bpy.data.libraries.load(blend, link=False) as (src, dst):
         missing = [n for n in names if n not in src.objects]
@@ -299,7 +300,7 @@ def mpfb_load(blend, variant):
     for pb in rig.pose.bones:
         pb.rotation_mode = "QUATERNION"
     sub = ob.modifiers.new("subsurf", "SUBSURF")
-    sub.levels = sub.render_levels = 1
+    sub.levels = sub.render_levels = int(subsurf)
     finger_ids(ob)
     return ob, rig
 
@@ -643,7 +644,7 @@ def main():
             var = job.get("variant") or cfg.get("variant", meta["ref"])
             key = var
             if var not in hands:
-                hands[var], rigs[var] = mpfb_load(blend, var)
+                hands[var], rigs[var] = mpfb_load(blend, var, cfg.get("subsurf", 1))
             mv = meta["variants"][var]
             hmode = job.get("handle") or cfg.get("handle", "fit")
             pair = None
@@ -660,6 +661,8 @@ def main():
                     pair = pair_matrix(Hh, G["pair"]["spacing"] * mv["hand_width"], G["pair"]["roll"])
             else:
                 Q = {} if job["pose"] == "rest" else meta["poses"][job["pose"]]
+                if job.get("Q"):                     # pass 8: bone quaternions given per job (e.g. more joint bend)
+                    Q = dict(Q, **job["Q"])
                 if hmode == "fit":                   # the radius the shared grip values close round on this hand
                     CYL.update(c=tuple(mv["handle_c_fit"]), r=mv["handle_r_fit"])
                 else:                                # the shared radius, against this hand's palm

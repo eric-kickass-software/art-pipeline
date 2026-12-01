@@ -163,3 +163,46 @@ def test_median_idx_removes_slivers_keeps_bands():
     out = hp._median_idx(idx, body, 5)
     assert (out[:, 10 * s:11 * s] == 3).all()
     assert (out[5 * s:35 * s, 27 * s:30 * s] == 1).all()
+
+# ----------------------------------------------------------------------------- pass 8: the drawn silhouette
+def test_trace_outline_and_douglas_peucker_give_a_square_its_four_corners():
+    m = np.zeros((40, 40), bool); m[10:30, 5:25] = True
+    pts = hp.trace_outline(m)
+    assert len(pts) == 2 * (20 + 20) - 4
+    keep = pts[hp.douglas_peucker(pts, 0.8)]
+    assert len(keep) == 4 and {tuple(p) for p in keep.astype(int).tolist()} == {(5, 10), (24, 10), (24, 29), (5, 29)}
+
+
+def test_simplify_mask_straightens_a_wobbly_edge_and_keeps_the_area():
+    m = np.zeros((60, 60), bool); m[10:50, 10:50] = True
+    m[10:50:4, 50] = True                                   # one-pixel bumps along the right side
+    s = hp.simplify_mask(m, 1.5 * hp.SS)
+    assert s[12:48, 49].all() and not s[:, 52:].any()
+    pts = hp.trace_outline(m)
+    assert len(hp.douglas_peucker(pts, 1.5 * hp.SS)) <= 8
+    assert abs(int(s.sum()) - int(m.sum())) < 60
+
+
+def test_outside_is_the_background_reaching_the_border():
+    m = np.zeros((20, 20), bool); m[4:16, 4:16] = True; m[8:12, 8:12] = False   # a ring
+    o = hp._outside(m)
+    assert o[0, 0] and not o[10, 10] and not o[5, 5]
+
+
+def test_taper_fingers_narrows_the_tip_not_the_knuckle_and_spares_the_palm_side():
+    h, w = 200, 200
+    H = np.zeros((h, w), bool); fid = np.zeros((h, w), np.int16)
+    H[20:80, 20:180] = True                                 # palm
+    H[80:190, 90:130] = True; fid[80:190, 90:130] = 3      # a finger hanging from it
+    rm = hp.taper_fingers(H, fid, 0.3, 0.3)
+    assert rm.any() and not (rm & (fid == 0)).any()
+    assert rm[180:190].sum() > rm[85:95].sum()
+    H2 = hp.drawn_pre(H, fid, np.zeros((h, w)), dict(own_l=100.0), dict(l8_taper=0.3))
+    assert H2[50, 100] and H2[185, 110] and H2.sum() < H.sum()
+
+
+def test_look8_is_look7b_plus_the_drawn_keys():
+    L7, L8 = hp.LOOK7B, hp.LOOK8
+    assert L8["l8"] and L8["l8_taper"] > 0 and L8["gap_px"] < L7["gap_px"]
+    assert all(L8[k] == v for k, v in L7.items() if k != "gap_px")
+    assert not L7.get("l8")

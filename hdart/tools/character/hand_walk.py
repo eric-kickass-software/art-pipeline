@@ -325,6 +325,11 @@ HAND_LOOK7B = dict(HAND_LOOK7, look5b=dict(hp.LOOK7B), tones=dict(min_step=18.0)
                    pitch=dict(HAND_LOOK7["pitch"], **{"elf.female": dict(HAND_LOOK7["pitch"]["elf.female"], front_L=-20.0)}))
 
 
+# pass 8 (work/review/2026-12-01-a11-hands-pass8): pass 7b with the drawn silhouette (hp.LOOK8: the mesh, pose, views and
+# finger length as 7b)
+HAND_LOOK8 = dict(HAND_LOOK7B, look5b=dict(hp.LOOK8))
+
+
 def per_build(x, build):
     """A look value that may be given per build ({"<build>": v, "*": default}); other values as they are."""
     if isinstance(x, dict) and (build in x or "*" in x):
