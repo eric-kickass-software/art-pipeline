@@ -892,7 +892,8 @@ def round_joints(V: dict, order, lab: np.ndarray, fg: np.ndarray, rgb: np.ndarra
     """(lab, discs) with the shoulders and hips cut round (see above). Per root joint k: the disc's radius is the
     pivot's distance to the background less the line (kept within DISC_RANGE x R); the part on top owns the figure in
     it, the other continues under it. Hips: the thigh's pixels outside the disc behind its pivot (the outer hip) or past
-    the disc on the body's side of the bone (the crotch) go to the torso, within DISC_BEHIND radii. Shoulders:
+    the disc on the body's side of the bone (the crotch) go to the torso, within DISC_BEHIND radii, the crotch's
+    never below the crotch (the thigh's inner side stays the thigh's: no strip of it hangs from the crotch). Shoulders:
     _arm_border decides torso against arm; a far arm's disc reaches the silhouette (its ball's outline). Only the limb's
     and the torso's pixels change hands (hair over a shoulder stays the head's). discs: {k: {"c": canvas complex, "R":
     px, "over", "under": the part continuing under the disc, "u": bone direction, "spine": the body's side;
@@ -914,9 +915,14 @@ def round_joints(V: dict, order, lab: np.ndarray, fg: np.ndarray, rgb: np.ndarra
                 ball = float(np.abs(out_ - p).min()) if len(out_) else R + lw
                 R = int(min(max(R + lw, ball) - 1, BALL_MAX * (R + lw)) / S * 10) / 10 * S   # rounded down (as recorded)
             extra["line"] = _arm_border(lab, order, V, k, p, R, i < ti, rgb, fg, lw, line)
-        else:
-            inner = q.imag * spine > R   # past the disc on the body's side of the bone: the crotch (the bone cost gives
-            L = lab[y0:y1, x0:x1]        # the thigh body there; turning, it would leave a hole)
+        else:   # past the disc on the body's side of the bone, not below the crotch (down the spine): the crotch (the
+            # bone cost gives the thigh body there; turning, it would leave a hole). Below the crotch it is the thigh's
+            # inner side: a strip of it on the torso stayed hanging from the crotch as the thigh swung away. Behind
+            # the pivot stays the torso's (A11.18: a thigh on top ends in its disc's round arc there)
+            cr = complex(*(rig.joint(V, "crotch") * S))
+            down = _unit(complex(*(rig.joint(V, "pelvis") * S)) - complex(*(rig.joint(V, "neck") * S)))
+            inner = (q.imag * spine > R) & (((P - cr) * np.conj(down)).real <= 0)
+            L = lab[y0:y1, x0:x1]
             L[(L == i) & (behind | inner) & ~disc & (r < DISC_BEHIND * R)] = ti
             L[((L == i) | (L == ti)) & disc & sub] = top
         discs[k] = {"c": p, "R": R, "over": order[top], "under": order[low], "u": u, "spine": spine, **extra}
@@ -1150,6 +1156,39 @@ def rebuilt_error(cut: Cut) -> float:
     written: cut() keeps every own pixel (islands too), and checks the written files the same way (meta rebuilt_error)."""
     got = np.any(list(cut.own.values()), 0)
     return float((cut.fg & ~got).sum() / max(1, cut.fg.sum()))
+
+
+ORPHAN_MIN = 2.0   # orphans: a thin spur counts from this x (2r+1)^2 px (smaller: the corner where a border meets the outline)
+
+
+def orphans(cut: Cut, r: int | None = None) -> dict:
+    """Orphaned bits of the cut: per part {"spur": px, "island": px, "rim": px, "mask"}. A spur: what an opening by r
+    (default the figure's line width) takes off the part's own pixels where the figure itself is wider (a strip of one
+    part along another's outline, ORPHAN_MIN pieces and up); an island: the part's pieces (4 neighbours) besides its
+    biggest. Both stay put while the part they hug turns away (a strip of thigh outline hanging from the crotch). A
+    spur wholly along a round joint's disc (within its radius + 2r) is a "rim" instead: the disc turns into itself, so
+    it never hangs (the torso's outline over the near arm's shoulder disc). mask: spurs and islands."""
+    fg = cut.fg; r = r or _line_of(cut.rgb, fg)[0]; wide = imageops.grow(imageops.erode(fg, r), r)
+    ys, xs = np.nonzero(fg); y0, y1, x0, x1 = max(0, ys.min() - 1), ys.max() + 2, max(0, xs.min() - 1), xs.max() + 2
+    sl = np.s_[y0:y1, x0:x1]; big = ORPHAN_MIN * (2 * r + 1) ** 2; out = {}; S = fg.shape[0] / rig.PX
+    ring = np.zeros(fg.shape, bool)
+    for dk in (cut.V.get("discs") or {}).values():
+        ring |= _disc_mask(complex(*dk["c"]) * S, dk["R"] * S + 2 * r, fg.shape[0])
+    for n in cut.V["order"]:
+        O = cut.own[n][sl]; mask = np.zeros(fg.shape, bool); spur = isl = rim = 0
+        if O.any():
+            thin = O & ~imageops.grow(imageops.erode(O, r), r) & wide[sl]
+            ids = _pieces(thin)
+            if (ids >= 0).any():
+                k, cnt = np.unique(ids[ids >= 0], return_counts=True); k = k[cnt >= big]
+                on_rim = [i for i in k if ring[sl][ids == i].all()]
+                keep = np.isin(ids, [i for i in k if i not in on_rim]); mask[sl] |= keep; spur = int(keep.sum())
+                rim = int(np.isin(ids, on_rim).sum())
+            ids = _pieces(O); k, cnt = np.unique(ids[ids >= 0], return_counts=True)
+            if len(k) > 1:
+                m = (ids >= 0) & (ids != k[cnt.argmax()]); mask[sl] |= m; isl = int(m.sum())
+        out[n] = {"spur": spur, "island": isl, "rim": rim, "mask": mask}
+    return out
 
 
 def seams(V: dict) -> list:
