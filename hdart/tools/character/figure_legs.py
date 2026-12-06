@@ -505,7 +505,8 @@ def composite(rgb, init, out, mask, keep, new, torso):
     fg = foreground(res)
     loose = fg & ~imageops.components(fg, 1500) & (mask > 0)
     band = (mask > 0) & ~_dil(new, 3) & ~_dil(torso, 3)
-    strict = res.astype(int).min(-1) < 200
+    strict = res.astype(np.float32) @ np.float32([0.299, 0.587, 0.114]) < 200   # by luminance: pale skin's blue
+    # channel dips under 200, and by the darkest channel its lit patches read as dark dashes (white specks on elf legs)
     inb = strict & band
     attached = _reconstruct(_dil(strict & ~band, 1) & inb, inb)
     loose |= _dil(inb & ~attached, 2) & fg & band
