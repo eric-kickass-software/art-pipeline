@@ -64,6 +64,7 @@ LIKE = {"halforc.male": dict(denoise=0.58, phrase=" Thick powerful legs with bul
                                                    "muscle lines drawn as in the reference.")}
 BG = 255
 KEEP_GROW = 26         # px round the guide's legs where FLUX may still draw
+HIP_REFILL = 48        # px from the torso part where the blanked hip disc's cloth is put back (make_init)
 EXTRA_TRIES = 1        # seeds tried past `seeds` when some were rejected (snap-back)
 TO_CUT = {"hip": "pivot", "knee": "mid", "ankle": "end", "toe": "tip"}   # guide point -> the cut's leg joint
 
@@ -428,6 +429,14 @@ def make_init(rgb, m, layers, order, grow=10, blur=4):
     init = np.asarray(im.convert("RGB")).copy()
     init[torso] = rgb[torso]
     new = np.any([layers[leg][..., 3] > 0 for leg in LEGS], 0)
+    # The near thigh owns its round disc at the hip, cloth included (A11.18): blanked above, the guide's thigh doesn't
+    # fill its top, and FLUX keeps that white as white cloth. Put the figure's own cloth back there: cloth pixels left
+    # blank, near the torso part and joined to its cloth (so no old leg comes back further down).
+    cl = _cloth_mask(rgb)
+    gap = old & ~new & _dil(torso, HIP_REFILL)
+    refill = _reconstruct(cl & torso, cl & (torso | gap)) & gap
+    refill |= _ero(_dil(refill | torso, 3), 3) & gap   # the cloth's own fold lines and specks inside it
+    init[refill] = rgb[refill]
     core = (old | new) & ~torso
 
     def soft(r):
