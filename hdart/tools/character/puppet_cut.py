@@ -869,6 +869,7 @@ BOX_K = 1.15              # a shoulder's working box: pivot +- this x the upper 
 SEED_T = (0.5, 0.95)      # arm seeds: this stretch of the upper bone (share of pivot -> elbow), then on towards the pivot
 SEED_MIN = 0.05           # ... until the first drawn line (the chest's contour can lie over the pivot) or this,
 SEED_W = 2.5              # ... within this many px of the bone; the forearm seeds the arm too
+SEED_COL = 0.06           # ... a far arm's bone seeds only within this chromaticity distance (r, g, b over their sum) of its forearm's median
 FAR_SEED = 0.8            # torso seeds: torso pixels at least this x the box's half-size from the pivot and OFF_BONE disc
 OFF_BONE = 1.6            # radii off the upper bone, the spine, and the figure behind the pivot outside the disc
 BALL_MAX = 1.35           # a far arm's disc grows out to its ball's outline (above and outside the pivot) up to this x
@@ -1008,7 +1009,14 @@ def _arm_border(lab, order, V, k, p, R, far, rgb, fg, lw, line) -> float:
         if not (0 <= yi < ok.shape[0] and 0 <= xi < ok.shape[1]) or dk[yi, xi] or not ok[yi, xi]:
             break
         t_lo = tt
-    seed_a = ok & ~dk & (((q.real >= t_lo * bl) & (q.real <= SEED_T[1] * bl) & (np.abs(q.imag) <= SEED_W)) | (L == li))
+    bone = (q.real >= t_lo * bl) & (q.real <= SEED_T[1] * bl) & (np.abs(q.imag) <= SEED_W)
+    if far:   # a far arm's bone can run under the torso drawn over it (a bust over the arm): seed only what looks like
+        fa = (L == li) & ~dk   # the visible forearm (a sleeve matches its own sleeve), not the bra / chest over the bone
+        if fa.sum() >= 30:   # by chromaticity: lit and shaded skin stay close, a grey bra does not
+            px = rgb[sl].astype(float); ch = px / np.maximum(px.sum(-1, keepdims=True), 1.0)
+            ref = np.median(ch[fa], 0)
+            bone &= np.linalg.norm(ch - ref, axis=-1) <= SEED_COL
+    seed_a = ok & ~dk & (bone | (L == li))
     nk, pv = complex(*(rig.joint(V, "neck") * S)), complex(*(rig.joint(V, "pelvis") * S))
     ts = np.clip(((P - nk) * np.conj(pv - nk)).real / max(abs(pv - nk) ** 2, 1e-9), 0, 1)
     spine = np.abs(P - (nk + ts * (pv - nk))) <= 2.5
@@ -1016,7 +1024,10 @@ def _arm_border(lab, order, V, k, p, R, far, rgb, fg, lw, line) -> float:
     # behind and on the outer side only: beside the pivot on the body's side lies the armpit of an arm held out, where
     # the drawing decides (a seed there gave the torso the arm's side of the chest's contour)
     behind = (q.real < ARC_COS * r) & ((q.real < 0) | (q.imag * sp < 0)) & (r > R + 2)
-    seed_t = ok & ~dk & (((L == ti) & (((r >= FAR_SEED * hb) & (off >= OFF_BONE * R)) | spine)) | ((L != li) & behind)) & ~seed_a
+    # the chest on the body's side, well off the bone, near the shoulder too: a bust there is the torso's (fenced from
+    # the far torso seeds by its bra / cup lines and from the arm by one contour, the arm took its outer curve)
+    chest = (q.imag * sp > 0) & (off >= OFF_BONE * R)
+    seed_t = ok & ~dk & (((L == ti) & (((r >= FAR_SEED * hb) & (off >= OFF_BONE * R)) | spine | chest)) | ((L != li) & behind)) & ~seed_a
     ring = (np.abs(r - R) <= 1) & (q.real < ARC_COS * np.maximum(r, 1e-9)) & ~dk
     own = _compete(1.0 + W_LINE * dk + W_ARC * ring, ok, [seed_a, seed_t])
     new = L.copy(); ch = ((L == ti) | (L == ui)) & (own >= 0)
